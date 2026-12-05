@@ -10882,6 +10882,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("GeometryNode", "GeometryNodePointsToVertices");
   define("GeometryNode", "GeometryNodePointsToVolume");
   define("GeometryNode", "GeometryNodeProximity");
+  define("GeometryNode", "GeometryNodePuncligaGlue");
   define("GeometryNode", "GeometryNodePuncligaSpherePacking");
   define("GeometryNode", "GeometryNodeRagdollBonesMerge");
   define("GeometryNode", "GeometryNodeRagdollJoints");
@@ -10890,6 +10891,8 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("GeometryNode", "GeometryNodeRBDCollider");
   define("GeometryNode", "GeometryNodeRBDConstraintFromPieces");
   define("GeometryNode", "GeometryNodeRBDConstraintLines");
+  define("GeometryNode", "GeometryNodeRBDJoint");
+  define("GeometryNode", "GeometryNodeRBDVehicleController");
   define("GeometryNode", "GeometryNodeRegexRemoveNamedAttribute");
   define("GeometryNode", "GeometryNodeRemesh");
   define("GeometryNode", "GeometryNodeRealizeInstances");

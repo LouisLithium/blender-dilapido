@@ -20,6 +20,8 @@
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
 
+#include <cstring>
+
 namespace blender {
 
 static CLG_LogRef LOG = {"image.gpu"};
@@ -353,8 +355,13 @@ void IMB_update_gpu_texture_sub(gpu::Texture *tex,
   }
 }
 
-gpu::Texture *IMB_create_gpu_texture(
-    const char *name, ImBuf *ibuf, bool use_high_bitdepth, bool use_premult, const bool limit_size)
+gpu::Texture *IMB_create_gpu_texture(const char *name,
+                                     ImBuf *ibuf,
+                                     bool use_high_bitdepth,
+                                     bool use_premult,
+                                     const bool limit_size,
+                                     GPUPixelBuffer *staging_buffer,
+                                     bool *r_used_staging)
 {
   gpu::Texture *tex = nullptr;
   int size[2] = {ibuf->x, ibuf->y};
@@ -442,7 +449,38 @@ gpu::Texture *IMB_create_gpu_texture(
   BLI_assert(tex != nullptr);
   eGPUDataFormat data_format;
   void *data = imb_gpu_get_data(ibuf, do_rescale, size, use_premult, true, &freebuf, &data_format);
-  GPU_texture_update(tex, data_format, data);
+  if (data == nullptr) {
+    GPU_TEXTURE_FREE_SAFE(tex);
+    return nullptr;
+  }
+
+  /* Optional staging-ring upload: copy into the caller-owned mapped pixel
+   * buffer and enqueue the GPU-side copy. The pixel-buffer path requires data
+   * that already matches the device format, so only use it for packed 4-channel
+   * byte uploads. Float/half conversions fall back to the regular path. */
+  bool used_staging = false;
+  const bool can_stage = staging_buffer != nullptr && data_format == GPU_DATA_UBYTE &&
+                         !imb_is_grayscale_texture_format_compatible(ibuf);
+  if (can_stage) {
+    const size_t pixels = size_t(size[0]) * size_t(size[1]);
+    const size_t data_bytes = pixels * sizeof(uchar[4]);
+    if (GPU_pixel_buffer_size(staging_buffer) >= data_bytes) {
+      void *mapped = GPU_pixel_buffer_map(staging_buffer);
+      if (mapped != nullptr) {
+        memcpy(mapped, data, data_bytes);
+        GPU_pixel_buffer_unmap(staging_buffer);
+        GPU_texture_update_sub_from_pixel_buffer(
+            tex, data_format, staging_buffer, 0, 0, 0, size[0], size[1], 1);
+        used_staging = true;
+      }
+    }
+  }
+  if (!used_staging) {
+    GPU_texture_update(tex, data_format, data);
+  }
+  if (r_used_staging != nullptr) {
+    *r_used_staging = used_staging;
+  }
 
   GPU_texture_swizzle_set(tex, imb_gpu_get_swizzle(ibuf));
   GPU_texture_anisotropic_filter(tex, true);

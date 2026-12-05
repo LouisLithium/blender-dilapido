@@ -21,6 +21,8 @@ The panel lives in the sidebar of the Geometry Nodes editor and offers:
 - `Update Selected Node Group` refreshes the asset behind the selected group node: linked copies
   reload their library (in place), appended copies are replaced with a fresh copy from the shipped
   asset and every user is switched over with the links restored by socket name.
+- `Open Vertical UI` opens the current geometry node tree in a new window as a **vertical** node
+  graph (nodes flow top to bottom, parameters live in the sidebar). See `vertical_ui/`.
 
 Everything is wired, so a modifier that has this node tree runs right away; the sizes are sensible
 defaults that can be tweaked afterwards.
@@ -29,7 +31,7 @@ defaults that can be tweaked afterwards.
 bl_info = {
     "name": "Dilapido Assist",
     "author": "Dilapido",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (5, 2, 0),
     "location": "Geometry Nodes editor > Sidebar > Dilapido",
     "description": "One click rigid body and crowd setups plus asset updates with the Jolt solver",
@@ -41,6 +43,11 @@ import re
 
 import bpy
 from bpy.types import Operator, Panel
+
+try:
+    from . import vertical_ui
+except ImportError:  # running this file directly
+    vertical_ui = None
 
 #: Name of the asset node group that wraps the simulation zone.
 ASSET_GROUP_NAME = "Rigid Body Dynamics"
@@ -204,6 +211,33 @@ def _replace_appended_group(group):
     return True
 
 
+def _collect_update_targets(groups):
+    """Split the selected groups into unique local names and library -> group names.
+
+    Every RNA access is guarded: `Library.reload()` replaces the datablocks of that library, so
+    group/library references collected earlier can turn into removed RNA structs.
+    """
+    linked = {}
+    appended = []
+    seen = set()
+    for group in groups:
+        try:
+            key = group.as_pointer()
+            if key in seen:
+                continue
+            seen.add(key)
+            name = group.name
+            library = group.library
+            library_name = library.name if library is not None else None
+        except ReferenceError:
+            continue
+        if library_name is None:
+            appended.append(name)
+        else:
+            linked.setdefault(library_name, []).append(name)
+    return linked, appended
+
+
 def update_node_groups(groups):
     """Refresh node groups from their asset source.
 
@@ -211,34 +245,52 @@ def update_node_groups(groups):
     Appended groups get a fresh copy from the shipped asset, every node/modifier using them is
     switched over, and the links are restored by socket name.
 
+    Names are collected before anything is reloaded: `Library.reload()` invalidates the RNA
+    pointers of the reloaded file (including the `Library` itself), so holding on to a
+    `bpy.types.Library` across the call raises `ReferenceError` afterwards.
+
     Returns `(linked, appended, skipped)`.
     """
     linked = 0
     appended = 0
     skipped = 0
-    reloaded = set()
-    seen = set()
-    for group in groups:
-        key = group.as_pointer()
-        if key in seen:
-            continue
-        seen.add(key)
-        if group.library is not None:
-            library = group.library
-            if library.name in reloaded:
-                linked += 1
-                continue
+
+    linked_groups, appended_groups = _collect_update_targets(groups)
+
+    # Local (appended) copies first, so a reload cannot rename them underneath us.
+    for name in appended_groups:
+        try:
+            group = bpy.data.node_groups.get(name)
+        except ReferenceError:
+            group = None
+        replaced = False
+        if group is not None and group.library is None:
             try:
-                library.reload()
-            except (RuntimeError, OSError):
-                skipped += 1
-                continue
-            reloaded.add(library.name)
-            linked += 1
-        elif _replace_appended_group(group):
+                replaced = _replace_appended_group(group)
+            except ReferenceError:
+                replaced = False
+        if replaced:
             appended += 1
         else:
             skipped += 1
+
+    for library_name, group_names in linked_groups.items():
+        try:
+            library = bpy.data.libraries.get(library_name)
+        except ReferenceError:
+            library = None
+        reloaded = False
+        if library is not None:
+            try:
+                library.reload()
+                reloaded = True
+            except (RuntimeError, OSError):
+                reloaded = False
+        if reloaded:
+            linked += len(group_names)
+        else:
+            skipped += len(group_names)
+
     return linked, appended, skipped
 
 
@@ -1163,6 +1215,11 @@ class DILAPIDO_OT_quick_rbd(Operator):
 
     bl_idname = "dilapido.quick_rbd"
     bl_label = "Quick RBD"
+    bl_description = (
+        "Fracture the input geometry, group the pieces into clusters, weld them with breakable "
+        "constraints and solve them with Jolt. Colliders and a floor are not created: add a "
+        "Dilapido Collider to the world bundle"
+    )
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -1187,6 +1244,11 @@ class DILAPIDO_OT_quick_crowd_walk(Operator):
 
     bl_idname = "dilapido.quick_crowd_walk"
     bl_label = "Quick Crowd Walk"
+    bl_description = (
+        "Build the walking crowd template: Idle/Walk/Run states, spawn scattering, target "
+        "navigation, local separation and the skinned instances. External objects are picked on "
+        "the generated Object nodes, the group interface is left untouched"
+    )
     bl_options = {"REGISTER", "UNDO"}
 
     realize_output: bpy.props.BoolProperty(
@@ -1224,6 +1286,11 @@ class DILAPIDO_OT_quick_crowd_ragdoll(Operator):
 
     bl_idname = "dilapido.quick_crowd_ragdoll"
     bl_label = "Quick Crowd Ragdoll"
+    bl_description = (
+        "Build the walking crowd template plus a shared ragdoll world, the per-agent ragdoll "
+        "switch and the recovery blend. Colliders and a floor are not created: add a Dilapido "
+        "Collider to the world bundle"
+    )
     bl_options = {"REGISTER", "UNDO"}
 
     realize_output: bpy.props.BoolProperty(
@@ -1353,17 +1420,8 @@ class DILAPIDO_PT_assist(Panel):
         column.separator()
         column.operator("dilapido.update_selected_node_group", icon="FILE_REFRESH")
         column.operator("dilapido.auto_arrange", icon="NODETREE")
-        layout.label(text="Quick RBD: fracture, clusters, constraints and the solver.", icon="INFO")
-        layout.label(text="Quick Crowd Walk: states, target motion, separation and skinning.",
-                     icon="INFO")
-        layout.label(text="Quick Crowd Ragdoll: the walk crowd plus a shared ragdoll switch.",
-                     icon="INFO")
-        layout.label(text="Ragdoll colliders/floor are not created: add them to the world bundle.",
-                     icon="INFO")
-        layout.label(text="Update Selected Node Group: refresh an asset node after it changed.",
-                     icon="INFO")
-        layout.label(text="Auto Arrange: selected nodes, or all nodes when nothing is selected.",
-                     icon="INFO")
+        column.separator()
+        column.operator("dilapido.open_vertical_ui", icon="WINDOW")
 
 
 classes = (
@@ -1379,9 +1437,13 @@ classes = (
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
+    if vertical_ui is not None:
+        vertical_ui.register()
 
 
 def unregister():
+    if vertical_ui is not None:
+        vertical_ui.unregister()
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 

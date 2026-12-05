@@ -225,6 +225,13 @@ static void scene_init_data(ID *id)
 
   STRNCPY_UTF8(scene->r.engine, RE_engine_id_BLENDER_EEVEE);
 
+  /* Simplify > Texture Resolution defaults (1.0 = full resolution). */
+  scene->eevee.texture_resolution = 1.0f;
+  scene->eevee.texture_resolution_render = 1.0f;
+  /* Viewport double-buffered streaming defaults. */
+  scene->eevee.texture_streaming_viewport_backs = 1;
+  scene->eevee.texture_streaming_viewport_lod = 2;
+
   STRNCPY(scene->r.pic, U.renderdir);
 
   /* NOTE: in header_info.c the scene copy happens...,

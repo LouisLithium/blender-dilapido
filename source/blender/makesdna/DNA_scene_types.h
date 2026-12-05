@@ -2727,6 +2727,18 @@ struct SceneEEVEE {
 
   float overscan = 3.0f;
   float light_threshold = 0.01f;
+
+  /* Texture streaming (mip-level). */
+  int use_texture_streaming = 0;
+  int texture_streaming_prepass_lod = 3;
+  int texture_streaming_budget_mb = 4096;
+  int _pad_texture_streaming = 0;
+  /* Simplify > Texture Resolution scale (1.0 = full resolution). */
+  float texture_resolution = 1.0f;
+  float texture_resolution_render = 1.0f;
+  /* Viewport double-buffered streaming tuning. */
+  int texture_streaming_viewport_backs = 1;
+  int texture_streaming_viewport_lod = 2;
 };
 
 struct SceneGpencil {

@@ -4,6 +4,10 @@
 
 from bpy.types import Panel
 from bpy.app.translations import contexts as i18n_contexts
+
+import bpy
+
+
 from bl_ui.properties_grease_pencil_common import GreasePencilSimplifyPanel
 from bl_ui.space_view3d import (
     VIEW3D_PT_shading_lighting,
@@ -841,6 +845,53 @@ class RENDER_PT_eevee_performance(RenderButtonsPanel, Panel):
         layout.prop(rd, "anisotropic_filter")
 
 
+class RENDER_PT_eevee_texture_streaming(RenderButtonsPanel, Panel):
+    bl_label = "Texture Streaming"
+    bl_parent_id = "RENDER_PT_eevee_performance"
+    bl_options = set()
+    COMPAT_ENGINES = {'BLENDER_EEVEE'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.engine in cls.COMPAT_ENGINES)
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.eevee
+
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        layout.prop(props, "use_texture_streaming")
+        col = layout.column()
+        col.active = props.use_texture_streaming
+        col.prop(props, "texture_streaming_prepass_lod")
+        col.prop(props, "texture_streaming_budget_mb")
+
+        col = layout.column()
+        col.separator()
+        col.label(text="Viewport")
+        col.prop(props, "texture_streaming_viewport_lod")
+        col.prop(props, "texture_streaming_viewport_backs")
+
+        col = layout.column(align=True)
+        col.active = props.use_texture_streaming
+        col.label(text="Cache: <image dir>/blender_tx")
+        row = col.row(align=True)
+        row.operator("render.generate_texture_cache", text="Generate Cache")
+        row.operator("render.clear_texture_cache", text="Clear Cache")
+
+        if props.use_texture_streaming and props.texture_streaming_prepass_lod > 0:
+            layout.label(
+                text="Pre-pass uses 1 sample; set Pre-pass LOD to 0 if lighting changes",
+                icon='INFO',
+            )
+        layout.label(
+            text="Viewport streams progressively with a double-buffered mip cache; final renders use the full budget",
+            icon='INFO',
+        )
+
+
 class CompositorPerformanceButtonsPanel:
     bl_label = "Compositor"
 
@@ -1132,6 +1183,11 @@ class RENDER_PT_simplify_viewport(RenderButtonsPanel, Panel):
         col = flow.column()
         col.prop(rd, "use_simplify_normals", text="Normals")
 
+        if context.engine == 'BLENDER_EEVEE':
+            col = layout.column()
+            col.separator()
+            col.prop(context.scene.eevee, "texture_resolution", text="Texture Resolution")
+
 
 class RENDER_PT_simplify_render(RenderButtonsPanel, Panel):
     bl_label = "Render"
@@ -1157,6 +1213,11 @@ class RENDER_PT_simplify_render(RenderButtonsPanel, Panel):
 
         col = flow.column()
         col.prop(rd, "simplify_child_particles_render", text="Max Child Particles")
+
+        if context.engine == 'BLENDER_EEVEE':
+            col = layout.column()
+            col.separator()
+            col.prop(context.scene.eevee, "texture_resolution_render", text="Texture Resolution")
 
 
 class RENDER_PT_simplify_greasepencil(RenderButtonsPanel, Panel, GreasePencilSimplifyPanel):
@@ -1218,6 +1279,7 @@ classes = (
     RENDER_PT_eevee_motion_blur_curve,
     RENDER_PT_eevee_film,
     RENDER_PT_eevee_performance,
+    RENDER_PT_eevee_texture_streaming,
     RENDER_PT_eevee_performance_memory,
     RENDER_PT_eevee_performance_viewport,
     RENDER_PT_eevee_performance_compositor,

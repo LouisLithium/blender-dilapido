@@ -423,6 +423,7 @@ void LookdevModule::sync_pass(PassSimple &pass,
   pass.bind_resources(inst_.volume_probes);
   pass.bind_resources(inst_.sphere_probes);
   pass.bind_resources(inst_.planar_probes);
+  pass.bind_resources(inst_.materials);
   pass.draw(geom, res_handle, 0);
 }
 

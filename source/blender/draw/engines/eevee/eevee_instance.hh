@@ -265,6 +265,10 @@ class Instance : public DrawEngine {
 
   void render_sync();
   void render_frame(RenderEngine *engine, RenderLayer *render_layer, const char *view_name);
+  /** Render one sample for texture feedback only, without writing the render
+   * result. Used by the offline mip-streaming pre-pass. */
+  void render_feedback_only();
+  void store_material_feedback();
   void store_metadata(RenderResult *render_result);
 
   /* Viewport. */

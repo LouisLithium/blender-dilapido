@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 
 #include "BLI_array.hh"
 #include "BLI_bounds.hh"
@@ -240,13 +241,178 @@ void fill_solid(const Span<const SourceSample> samples,
   }
 }
 
+/** The values of one source voxel, stamped along a streak. */
+struct StreakValues {
+  float density = 0.0f;
+  float temperature = 0.0f;
+  float fuel = 0.0f;
+  openvdb::Vec3f velocity{0.0f};
+};
+
+void stamp_streak(openvdb::FloatGrid::Accessor &density,
+                  openvdb::FloatGrid::Accessor &temperature,
+                  openvdb::FloatGrid::Accessor &fuel,
+                  openvdb::Vec3fGrid::Accessor &velocity,
+                  const Coord &coord,
+                  const StreakValues &values)
+{
+  splat_value(density, coord, values.density, 1.0f);
+  splat_signed_value(temperature, coord, values.temperature, 1.0f);
+  splat_value(fuel, coord, values.fuel, 1.0f);
+  if (values.velocity.lengthSqr() > 0.0f) {
+    velocity.setValue(coord, values.velocity);
+  }
+}
+
+Coord round_coord(const openvdb::Vec3d &index)
+{
+  return Coord(int(std::lround(index.x())),
+               int(std::lround(index.y())),
+               int(std::lround(index.z())));
+}
+
+/**
+ * Stretches the rasterized grids along the velocity field.
+ *
+ * Every voxel that carries a velocity is stamped `Samples` times along `-velocity`, from the voxel
+ * itself (so the current pose keeps its full value) back to the position it had at the start of the
+ * shutter. The streak of a voxel is `|velocity| * shutter_time` meters long, so with a full frame
+ * shutter it covers exactly the distance the emitter travelled since the previous frame and no gap
+ * is left between two frames. A voxel whose streak is shorter than half a voxel is written as is.
+ *
+ * The velocity is written along with the scalars, so the solver advects the trail forward instead
+ * of leaving it behind. Values are merged with the same rules as the rasterizer (`max` for the
+ * positive fields, strongest value of either sign for the temperature), so overlapping streaks do
+ * not add up and the source keeps its strength.
+ */
+void apply_motion_blur(openvdb::FloatGrid::Ptr &density,
+                       openvdb::FloatGrid::Ptr &temperature,
+                       openvdb::FloatGrid::Ptr &fuel,
+                       openvdb::Vec3fGrid::Ptr &velocity,
+                       const SourceSettings &settings,
+                       SourceReport &report)
+{
+  const SourceMotionBlur &blur = settings.motion_blur;
+  if (!blur.enabled || blur.shutter_time <= 0.0f) {
+    return;
+  }
+  int samples = std::clamp(blur.samples, 1, 64);
+  if (samples <= 1) {
+    return;
+  }
+  const openvdb::math::Transform &transform = density->transform();
+  const openvdb::Vec3d voxel_size = transform.voxelSize();
+  if (voxel_size.x() <= 0.0 || voxel_size.y() <= 0.0 || voxel_size.z() <= 0.0) {
+    return;
+  }
+
+  /* Every seed writes up to `samples` voxels into four grids. Solid sources can have millions of
+   * interior voxels, so the requested count is clamped instead of freezing the node. */
+  constexpr int64_t budget = 40'000'000;
+  const int64_t seed_estimate = density->activeVoxelCount() +
+                                temperature->activeVoxelCount() + fuel->activeVoxelCount() +
+                                velocity->activeVoxelCount();
+  if (seed_estimate > 0 && seed_estimate * int64_t(samples) > budget) {
+    samples = int(std::max<int64_t>(1, budget / seed_estimate));
+    report.motion_blur_clamped = true;
+  }
+  report.motion_blur_samples = samples;
+  if (samples <= 1) {
+    return;
+  }
+
+  openvdb::FloatGrid::Ptr blurred_density;
+  openvdb::FloatGrid::Ptr blurred_temperature;
+  openvdb::FloatGrid::Ptr blurred_fuel;
+  openvdb::Vec3fGrid::Ptr blurred_velocity;
+  {
+    blurred_density = create_float_grid(transform.copy());
+    blurred_temperature = create_float_grid(transform.copy());
+    blurred_fuel = create_float_grid(transform.copy());
+    blurred_velocity = openvdb::Vec3fGrid::create(openvdb::Vec3f(0.0f));
+    blurred_velocity->setTransform(transform.copy());
+
+    openvdb::FloatGrid::Accessor out_density = blurred_density->getAccessor();
+    openvdb::FloatGrid::Accessor out_temperature = blurred_temperature->getAccessor();
+    openvdb::FloatGrid::Accessor out_fuel = blurred_fuel->getAccessor();
+    openvdb::Vec3fGrid::Accessor out_velocity = blurred_velocity->getAccessor();
+
+    const openvdb::FloatGrid::ConstAccessor src_density = density->getConstAccessor();
+    const openvdb::FloatGrid::ConstAccessor src_temperature = temperature->getConstAccessor();
+    const openvdb::FloatGrid::ConstAccessor src_fuel = fuel->getConstAccessor();
+    const openvdb::Vec3fGrid::ConstAccessor src_velocity = velocity->getConstAccessor();
+
+    /* Four grids usually share their active voxels; a marker keeps the work at one streak each. */
+    openvdb::Int32Grid::Ptr visited_grid = openvdb::Int32Grid::create(0);
+    openvdb::Int32Grid::Accessor visited = visited_grid->getAccessor();
+
+    const double shutter = double(blur.shutter_time);
+    auto process = [&](const Coord &coord) {
+      if (visited.getValue(coord) != 0) {
+        return;
+      }
+      visited.setValue(coord, 1);
+
+      StreakValues values;
+      values.density = src_density.getValue(coord);
+      values.temperature = src_temperature.getValue(coord);
+      values.fuel = src_fuel.getValue(coord);
+      values.velocity = src_velocity.getValue(coord);
+
+      report.motion_blur_streak = std::max(report.motion_blur_streak,
+                                           float(double(values.velocity.length()) * shutter));
+
+      /* The displacement in index units, so no world<->index conversion is needed per sample. */
+      const openvdb::Vec3d offset(values.velocity.x() / voxel_size.x() * shutter,
+                                  values.velocity.y() / voxel_size.y() * shutter,
+                                  values.velocity.z() / voxel_size.z() * shutter);
+      const double reach = std::max({std::fabs(offset.x()),
+                                     std::fabs(offset.y()),
+                                     std::fabs(offset.z())});
+      if (!(reach >= 0.5)) {
+        stamp_streak(out_density, out_temperature, out_fuel, out_velocity, coord, values);
+        return;
+      }
+      /* More samples than needed would only write the same voxel again. */
+      const int steps = std::min(samples, int(std::ceil(reach)) + 1);
+      for (int k = 0; k < steps; k++) {
+        const double t = double(k) / double(steps - 1);
+        const openvdb::Vec3d index(double(coord.x()) - offset.x() * t,
+                                   double(coord.y()) - offset.y() * t,
+                                   double(coord.z()) - offset.z() * t);
+        stamp_streak(
+            out_density, out_temperature, out_fuel, out_velocity, round_coord(index), values);
+      }
+    };
+
+    for (auto iter = density->cbeginValueOn(); iter; ++iter) {
+      process(iter.getCoord());
+    }
+    for (auto iter = temperature->cbeginValueOn(); iter; ++iter) {
+      process(iter.getCoord());
+    }
+    for (auto iter = fuel->cbeginValueOn(); iter; ++iter) {
+      process(iter.getCoord());
+    }
+    for (auto iter = velocity->cbeginValueOn(); iter; ++iter) {
+      process(iter.getCoord());
+    }
+  }
+
+  density = blurred_density;
+  temperature = blurred_temperature;
+  fuel = blurred_fuel;
+  velocity = blurred_velocity;
+}
+
 }  // namespace
 
 Volume *rasterize_source(const Span<const SourceSample> samples,
                          const Span<const int3> corner_tris,
                          const Span<const int> corner_verts,
                          const SourceValues &mean_values,
-                         const SourceSettings &settings)
+                         const SourceSettings &settings,
+                         SourceReport *r_report)
 {
   if (samples.is_empty()) {
     return nullptr;
@@ -307,6 +473,9 @@ Volume *rasterize_source(const Span<const SourceSample> samples,
   }
 
   Volume *volume = BKE_id_new_nomain<Volume>(nullptr);
+  SourceReport report_local;
+  SourceReport &report = r_report != nullptr ? *r_report : report_local;
+  apply_motion_blur(density, temperature, fuel, velocity, settings, report);
   density->tree().prune(1e-6f);
   temperature->tree().prune(1e-6f);
   fuel->tree().prune(1e-6f);
@@ -324,7 +493,8 @@ Volume *rasterize_source(const Span<const SourceSample> /*samples*/,
                          const Span<const int3> /*corner_tris*/,
                          const Span<const int> /*corner_verts*/,
                          const SourceValues & /*mean_values*/,
-                         const SourceSettings & /*settings*/)
+                         const SourceSettings & /*settings*/,
+                         SourceReport * /*r_report*/)
 {
   return nullptr;
 }

@@ -2091,6 +2091,78 @@ static void rna_SceneEEVEE_clamp_surface_indirect_update(Main * /*main*/,
   DEG_id_tag_update(&scene->world->id, ID_RECALC_SHADING);
 }
 
+static float rna_SceneEEVEE_texture_resolution_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return (eevee->texture_resolution > 0.0f) ? eevee->texture_resolution : 1.0f;
+}
+
+static void rna_SceneEEVEE_texture_resolution_set(PointerRNA *ptr, float value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  value = std::max(0.00001f, std::min(value, 1.0f));
+  eevee->texture_resolution = value;
+}
+
+static float rna_SceneEEVEE_texture_resolution_render_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return (eevee->texture_resolution_render > 0.0f) ? eevee->texture_resolution_render : 1.0f;
+}
+
+static void rna_SceneEEVEE_texture_resolution_render_set(PointerRNA *ptr, float value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  value = std::max(0.00001f, std::min(value, 1.0f));
+  eevee->texture_resolution_render = value;
+}
+
+static int rna_SceneEEVEE_texture_streaming_viewport_backs_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return (eevee->texture_streaming_viewport_backs >= 1) ?
+             eevee->texture_streaming_viewport_backs :
+             1;
+}
+
+static void rna_SceneEEVEE_texture_streaming_viewport_backs_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->texture_streaming_viewport_backs = std::max(1, std::min(value, 8));
+}
+
+static int rna_SceneEEVEE_texture_streaming_viewport_lod_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return (eevee->texture_streaming_viewport_lod >= 1) ?
+             eevee->texture_streaming_viewport_lod :
+             2;
+}
+
+static void rna_SceneEEVEE_texture_streaming_viewport_lod_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->texture_streaming_viewport_lod = std::max(1, std::min(value, 8));
+}
+
+static void rna_SceneEEVEE_texture_streaming_update(Main * /*bmain*/,
+                                                    Scene *scene,
+                                                    PointerRNA * /*ptr*/)
+{
+  SceneEEVEE *eevee = &scene->eevee;
+  if (!eevee->use_texture_streaming) {
+    return;
+  }
+  /* Files created before the streaming settings existed load with zeros. Seed
+   * the recommended defaults the first time streaming is enabled. */
+  if (eevee->texture_streaming_prepass_lod == 0 &&
+      eevee->texture_streaming_budget_mb == 0)
+  {
+    eevee->texture_streaming_prepass_lod = 3;
+    eevee->texture_streaming_budget_mb = 4096;
+  }
+}
+
 static void rna_SceneEEVEE_shadow_resolution_update(Main * /*bmain*/,
                                                     Scene *scene,
                                                     PointerRNA * /*ptr*/)
@@ -8769,6 +8841,83 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       prop, "Shadows Resolution Scale", "Resolution percentage of shadow maps");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, 0, "rna_SceneEEVEE_shadow_resolution_update");
+
+  prop = RNA_def_property(srna, "use_texture_streaming", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_texture_streaming", 1);
+  RNA_def_property_ui_text(
+      prop, "Texture Streaming", "Load only the texture mip levels needed by the view");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_texture_streaming_update");
+
+  prop = RNA_def_property(srna, "texture_streaming_prepass_lod", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "texture_streaming_prepass_lod");
+  RNA_def_property_range(prop, 0, 8);
+  RNA_def_property_ui_text(
+      prop, "Pre-pass LOD", "Coarse mip level used for the feedback pre-pass (0 disables)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "texture_streaming_budget_mb", PROP_INT, PROP_NONE);
+  RNA_def_property_int_sdna(prop, nullptr, "texture_streaming_budget_mb");
+  RNA_def_property_range(prop, 0, INT_MAX);
+  RNA_def_property_ui_text(
+      prop, "Texture Budget (MB)", "Resident texture budget; 0 uses the default");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "texture_resolution", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_funcs(prop,
+                               "rna_SceneEEVEE_texture_resolution_get",
+                               "rna_SceneEEVEE_texture_resolution_set",
+                               nullptr);
+  RNA_def_property_range(prop, 0.00001f, 1.0f);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(
+      prop,
+      "Viewport Texture Resolution",
+      "Scale factor for texture resolution used by viewport rendering");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "texture_resolution_render", PROP_FLOAT, PROP_FACTOR);
+  RNA_def_property_float_funcs(prop,
+                               "rna_SceneEEVEE_texture_resolution_render_get",
+                               "rna_SceneEEVEE_texture_resolution_render_set",
+                               nullptr);
+  RNA_def_property_range(prop, 0.00001f, 1.0f);
+  RNA_def_property_float_default(prop, 1.0f);
+  RNA_def_property_ui_text(prop,
+                           "Render Texture Resolution",
+                           "Scale factor for texture resolution used by final rendering");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "texture_streaming_viewport_backs", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_texture_streaming_viewport_backs_get",
+                             "rna_SceneEEVEE_texture_streaming_viewport_backs_set",
+                             nullptr);
+  RNA_def_property_range(prop, 1, 8);
+  RNA_def_property_int_default(prop, 1);
+  RNA_def_property_ui_text(prop,
+                           "Viewport Backs per Frame",
+                           "Image LOD swaps prepared per viewport frame");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "texture_streaming_viewport_lod", PROP_INT, PROP_NONE);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_texture_streaming_viewport_lod_get",
+                             "rna_SceneEEVEE_texture_streaming_viewport_lod_set",
+                             nullptr);
+  RNA_def_property_range(prop, 1, 8);
+  RNA_def_property_int_default(prop, 2);
+  RNA_def_property_ui_text(prop,
+                           "Viewport Start LOD",
+                           "Mip level used for the first viewport load of an image");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 }
 
 static void rna_def_scene_gpencil(BlenderRNA *brna)

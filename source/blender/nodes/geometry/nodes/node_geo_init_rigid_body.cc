@@ -28,6 +28,7 @@
 #include "BKE_geometry_set.hh"
 #include "BKE_instances.hh"
 #include "BKE_mesh.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_pointcloud.hh"
 #include "BLI_array.hh"
 #include "BLI_math_vector.hh"
@@ -96,6 +97,18 @@ static void node_declare(NodeDeclarationBuilder &b)
       .min(0.0f)
       .max(1.0f)
       .description("How much the angular velocity of every piece is damped per second");
+  b.add_input<decl::Float>("Friction"_ustr)
+      .default_value(0.6f)
+      .min(0.0f)
+      .max(10.0f)
+      .description(
+          "Contact friction of the pieces. Jolt combines this with the collider's friction; use a "
+          "higher value for tires (e.g. 1.0) and a lower one for ice");
+  b.add_input<decl::Float>("Restitution"_ustr)
+      .default_value(0.0f)
+      .min(0.0f)
+      .max(1.0f)
+      .description("Bounciness of the pieces (0 = inelastic, 1 = perfectly elastic)");
 
   b.add_output<decl::Geometry>("Pieces"_ustr);
 
@@ -145,6 +158,8 @@ static void init_pieces(GeometrySet &pieces,
                         const float density,
                         const float linear_damping,
                         const float angular_damping,
+                        const float friction,
+                        const float restitution,
                         const int group_id)
 {
   if (!pieces.has_instances()) {
@@ -179,6 +194,11 @@ static void init_pieces(GeometrySet &pieces,
                                                               AttrDomain::Instance);
   bke::SpanAttributeWriter<float> angular_dampings =
       instance_attributes.lookup_or_add_for_write_span<float>("angular_damping",
+                                                              AttrDomain::Instance);
+  bke::SpanAttributeWriter<float> frictions =
+      instance_attributes.lookup_or_add_for_write_span<float>("friction", AttrDomain::Instance);
+  bke::SpanAttributeWriter<float> restitutions =
+      instance_attributes.lookup_or_add_for_write_span<float>("restitution",
                                                               AttrDomain::Instance);
   for (const int i : IndexRange(instances_num)) {
     const int reference_i = reference_handles[i];
@@ -229,6 +249,8 @@ static void init_pieces(GeometrySet &pieces,
     masses.span[i] = mass;
     linear_dampings.span[i] = linear_damping;
     angular_dampings.span[i] = angular_damping;
+    frictions.span[i] = friction;
+    restitutions.span[i] = restitution;
     /* The group id is packed into the high digits, so the ids of different groups can never collide
      * while the user only has to type a small number (no need to count the pieces of other sets). */
     piece_ids.span[i] = (had_piece_ids ? piece_ids.span[i] : i) +
@@ -246,6 +268,8 @@ static void init_pieces(GeometrySet &pieces,
   masses.finish();
   linear_dampings.finish();
   angular_dampings.finish();
+  frictions.finish();
+  restitutions.finish();
 }
 
 /**
@@ -339,10 +363,18 @@ static void apply_initial_velocities(bke::Instances &instances,
 /**
  * Write the `active` flag that the solver reads per body.
  *
- * The default (`true` everywhere) does not write anything, so an `active` attribute that was stored
- * upstream keeps working (the same idea as the initial velocities).
+ * The attribute is created even when every piece is active. Leaving it out of the geometry would
+ * let `Join Geometry` (several rigid body sets solved in one world) fill it with the attribute type
+ * default (`false`) for the pieces that never wrote it, so those pieces would silently be treated
+ * as inactive and never be moved by the solver.
+ *
+ * When the input is not linked and stays at its default (`true`), an `active` attribute stored
+ * upstream keeps working (the same idea as the initial velocities): the existing values are kept
+ * and only a missing attribute is created.
  */
-static void apply_active_flags(bke::Instances &instances, const Field<bool> &active_field)
+static void apply_active_flags(bke::Instances &instances,
+                               const Field<bool> &active_field,
+                               const bool field_is_linked)
 {
   const int count = instances.instances_num();
   if (count == 0) {
@@ -354,18 +386,23 @@ static void apply_active_flags(bke::Instances &instances, const Field<bool> &act
   evaluator.evaluate();
   const VArray<bool> actives = evaluator.get_evaluated<bool>(0);
 
-  bool any_inactive = false;
+  bool all_active = true;
   for (const int i : IndexRange(count)) {
     if (!actives[i]) {
-      any_inactive = true;
+      all_active = false;
       break;
     }
   }
-  if (!any_inactive) {
+
+  bke::MutableAttributeAccessor attributes = instances.attributes_for_write();
+  if (all_active && !field_is_linked) {
+    const std::optional<bke::AttributeMetaData> meta = attributes.lookup_meta_data("active");
+    if (!meta.has_value() || meta->domain != AttrDomain::Instance) {
+      attributes.add<bool>("active", AttrDomain::Instance, bke::AttributeInitValue(true));
+    }
     return;
   }
 
-  bke::MutableAttributeAccessor attributes = instances.attributes_for_write();
   bke::SpanAttributeWriter<bool> active = attributes.lookup_or_add_for_write_span<bool>(
       "active", AttrDomain::Instance);
   for (const int i : IndexRange(count)) {
@@ -385,6 +422,8 @@ static void node_geo_exec(GeoNodeExecParams params)
   const float angular_damping = math::clamp(params.extract_input<float>("Angular Damping"_ustr),
                                             0.0f,
                                             1.0f);
+  const float friction = math::clamp(params.extract_input<float>("Friction"_ustr), 0.0f, 10.0f);
+  const float restitution = math::clamp(params.extract_input<float>("Restitution"_ustr), 0.0f, 1.0f);
   const int group_id = std::max(params.extract_input<int>("Group ID"_ustr), 0);
   const Field<float3> initial_velocity = params.extract_input<Field<float3>>(
       "Initial Velocity"_ustr);
@@ -394,11 +433,18 @@ static void node_geo_exec(GeoNodeExecParams params)
   const bool animate = params.extract_input<bool>("Animate"_ustr);
   const Field<bool> active_field = params.extract_input<Field<bool>>("Active"_ustr);
 
-  init_pieces(pieces, density, linear_damping, angular_damping, group_id);
+  init_pieces(pieces, density, linear_damping, angular_damping, friction, restitution, group_id);
   if (bke::Instances *instances = pieces.get_instances_for_write()) {
+    /* The `Active` socket is a field: when it is linked the user drives the flag per piece, so the
+     * attribute has to be written even if all pieces happen to be active this frame. */
+    const bNodeSocket *active_socket = params.node().input_by_identifier("Active"_ustr);
+    const bool active_field_is_linked = active_socket != nullptr &&
+                                        active_socket->is_logically_linked();
     apply_initial_velocities(*instances, initial_velocity, initial_angular_velocity);
-    apply_active_flags(*instances, active_field);
-    /* The solver reads this flag per body and animates (kinematic) the bodies that have it. */
+    apply_active_flags(*instances, active_field, active_field_is_linked);
+    /* The solver reads this flag per body and animates (kinematic) the bodies that have it. It is
+     * always written, even when it is `false`: a missing attribute would be filled with the type
+     * default by `Join Geometry` (see `apply_active_flags`). */
     bke::MutableAttributeAccessor attributes = instances->attributes_for_write();
     bke::SpanAttributeWriter<bool> animated =
         attributes.lookup_or_add_for_write_span<bool>("animated", AttrDomain::Instance);

@@ -33,6 +33,7 @@
 #include "BKE_geometry_set.hh"
 #include "BKE_instances.hh"
 #include "BLI_math_matrix.hh"
+#include "BLI_math_quaternion.hh"
 
 #include "BKE_collection.hh"
 #include "BKE_mesh.hh"
@@ -56,9 +57,26 @@ static constexpr int k_group_stride = 1000000;
 /** Center and bounds of one piece, in world space. */
 struct PieceInfo {
   int piece_id = -1;
+  /** Center of the piece's bounding box in world space (used for the contact test). */
   float3 center = float3(0.0f);
+  /**
+   * Origin of the rigid body, in world space: the instance transform's location. The constraint
+   * anchors are relative to this origin (the solver uses `anchor_world = position + R * anchor`),
+   * which is *not* the bounding box center once the piece is rotated: the AABB center of a rotated
+   * piece moves away from its origin. Using the AABB center would give the glue a rest pose that
+   * does not match the current pieces, so every pair would be pushed apart a little on the first
+   * frame.
+   */
+  float3 origin = float3(0.0f);
   float3 bounds_min = float3(0.0f);
   float3 bounds_max = float3(0.0f);
+  /**
+   * Rotation of the piece in world space. The anchors below are stored in the *local* space of the
+   * two pieces (the solver expects that), so a piece that was rotated after the fracture (for
+   * example by a `Transform Geometry` node) needs the world space offset rotated back into its
+   * local frame. Without this the glue pulls every rotated piece back towards its un-rotated pose.
+   */
+  math::Quaternion rotation = math::Quaternion(1.0f, 0.0f, 0.0f, 0.0f);
 };
 
 static void add_piece(PieceInfo &&info,
@@ -172,6 +190,8 @@ static void collect_pieces(const GeometrySet &geometry, Vector<PieceInfo> &r_pie
         continue;
       }
       info.center = (info.bounds_min + info.bounds_max) * 0.5f;
+      info.origin = transforms[i].location();
+      info.rotation = math::normalize(math::to_quaternion(transforms[i]));
       add_piece(std::move(info), piece_of_id, r_pieces);
     }
     return;
@@ -184,6 +204,13 @@ static void collect_pieces(const GeometrySet &geometry, Vector<PieceInfo> &r_pie
   const bke::AttributeAccessor attributes = mesh->attributes();
   const VArray<int> point_piece_ids =
       attributes.lookup_or_default<int>("piece_id", AttrDomain::Point, -1).varray;
+  /* Meshes with `piece_id` may also carry the body rotation (the solver reads that attribute for
+   * point based bodies), so the anchors have to be rotated back the same way as for instances. */
+  const VArray<math::Quaternion> point_rotations =
+      attributes
+          .lookup_or_default<math::Quaternion>(
+              "rotation", AttrDomain::Point, math::Quaternion(1.0f, 0.0f, 0.0f, 0.0f))
+          .varray;
   if (attributes.contains("piece_id") && point_piece_ids.size() == mesh->verts_num) {
     /* A mesh with `piece_id`: group the vertices by piece. */
     for (const int i : IndexRange(mesh->verts_num)) {
@@ -197,12 +224,16 @@ static void collect_pieces(const GeometrySet &geometry, Vector<PieceInfo> &r_pie
       }
       PieceInfo info;
       info.piece_id = piece_id;
+      info.rotation = math::normalize(point_rotations[i]);
       info.bounds_min = position;
       info.bounds_max = position;
       add_piece(std::move(info), piece_of_id, r_pieces);
     }
     for (PieceInfo &info : r_pieces) {
       info.center = (info.bounds_min + info.bounds_max) * 0.5f;
+      /* A mesh has no instance origin; the piece center is the closest thing the solver can use as
+       * the body position, and it matches what a point based body would be. */
+      info.origin = info.center;
     }
     return;
   }
@@ -217,6 +248,7 @@ static void collect_pieces(const GeometrySet &geometry, Vector<PieceInfo> &r_pie
     info.bounds_max = math::max(info.bounds_max, position);
   }
   info.center = (info.bounds_min + info.bounds_max) * 0.5f;
+  info.origin = info.center;
   add_piece(std::move(info), piece_of_id, r_pieces);
 }
 
@@ -423,20 +455,28 @@ static void node_geo_exec(GeoNodeExecParams params)
 
   for (const int i : contacts.index_range()) {
     const Contact &contact = contacts[i];
-    /* The constraint holds the midpoint between the two centers, expressed in the local space of
-     * each piece (whose origin is its center). */
-    const float3 offset = (contact.center_b - contact.center_a) * 0.5f;
-    positions.span[i] = (contact.center_a + contact.center_b) * 0.5f;
+    /* The constraint pins the midpoint between the two body origins, expressed in the local space
+     * of each piece. Using the *origins* (not the piece centers) keeps the rest pose exactly
+     * consistent with the current piece poses, so the glue does not move anything on the first
+     * frame. The offset is a world space vector, so it has to be rotated back into each piece's
+     * local frame: a rotated piece (e.g. after `Transform Geometry`) would otherwise be glued
+     * towards its un-rotated pose. */
+    const PieceInfo &piece_a = pieces[contact.index_a];
+    const PieceInfo &piece_b = pieces[contact.index_b];
+    const float3 joint = (piece_a.origin + piece_b.origin) * 0.5f;
+    const math::Quaternion rotation_a = math::invert(piece_a.rotation);
+    const math::Quaternion rotation_b = math::invert(piece_b.rotation);
+    positions.span[i] = joint;
     /* `body_a` / `body_b` reference `piece_id`, so they have to move with the offset as well,
      * otherwise the constraints would point at the wrong pieces after joining several sets. */
     /* Use the actual `piece_id`s of the pieces: they already carry the group offset from
      * Init Rigid Body, so the user never has to repeat anything here. Note that the ids are not
      * indices: with a `Group ID` they start at a million, and they can be sparse in general, so
      * looking a piece up by its id would read far out of bounds. */
-    body_a.span[i] = pieces[contact.index_a].piece_id;
-    body_b.span[i] = pieces[contact.index_b].piece_id;
-    anchor_a.span[i] = offset;
-    anchor_b.span[i] = -offset;
+    body_a.span[i] = piece_a.piece_id;
+    body_b.span[i] = piece_b.piece_id;
+    anchor_a.span[i] = math::transform_point(rotation_a, joint - piece_a.origin);
+    anchor_b.span[i] = math::transform_point(rotation_b, joint - piece_b.origin);
     enabled.span[i] = true;
     types.span[i] = constraint_type;
     frequencies.span[i] = frequency;

@@ -7,6 +7,9 @@
 #include <OpenImageIO/imagebufalgo.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 #include "BLI_listbase.h"
 #include "BLI_string_utf8.h"
@@ -99,7 +102,7 @@ static void fill_all_channels(T *pixels, int width, int height, int components, 
 
 template<typename T>
 static ImBuf *load_pixels(
-    ImageInput *in, int width, int height, int channels, ImBufFlags flags, bool use_all_planes)
+    ImageInput *in, int width, int height, int channels, ImBufFlags flags, bool use_all_planes, int mip)
 {
   /* Allocate the ImBuf for the image. */
   constexpr bool is_float = sizeof(T) > 1;
@@ -141,7 +144,7 @@ static ImBuf *load_pixels(
   void *ibuf_data = rect + ((stride_t(height) - 1) * ibuf_ystride);
 
   bool ok = in->read_image(
-      0, 0, 0, channels, format, ibuf_data, ibuf_xstride, -ibuf_ystride, AutoStride);
+      0, mip, 0, channels, format, ibuf_data, ibuf_xstride, -ibuf_ystride, AutoStride);
   if (!ok) {
     CLOG_ERROR(&LOG_READ, "OpenImageIO read failed: %s", in->geterror().c_str());
 
@@ -185,7 +188,10 @@ static void set_file_colorspace(ImFileColorSpace &r_colorspace,
 /**
  * Get an #ImBuf filled in with pixel data and associated metadata using the provided ImageInput.
  */
-static ImBuf *get_oiio_ibuf(ImageInput *in, const ReadContext &ctx, ImFileColorSpace &r_colorspace)
+static ImBuf *get_oiio_ibuf(ImageInput *in,
+                            const ReadContext &ctx,
+                            ImFileColorSpace &r_colorspace,
+                            int mip = 0)
 {
   const ImageSpec &spec = in->spec();
   const int width = spec.width;
@@ -208,10 +214,10 @@ static ImBuf *get_oiio_ibuf(ImageInput *in, const ReadContext &ctx, ImFileColorS
 
   ImBuf *ibuf = nullptr;
   if (is_float) {
-    ibuf = load_pixels<float>(in, width, height, channels, ctx.flags, use_all_planes);
+    ibuf = load_pixels<float>(in, width, height, channels, ctx.flags, use_all_planes, mip);
   }
   else {
-    ibuf = load_pixels<uchar>(in, width, height, channels, ctx.flags, use_all_planes);
+    ibuf = load_pixels<uchar>(in, width, height, channels, ctx.flags, use_all_planes, mip);
   }
 
   /* Fill in common ibuf properties. */
@@ -256,6 +262,123 @@ static ImBuf *get_oiio_ibuf(ImageInput *in, const ReadContext &ctx, ImFileColorS
     }
   }
 
+  return ibuf;
+}
+
+ImBuf *IMB_load_tx_mip(const char *filepath,
+                       int mip,
+                       ImBufFlags flags,
+                       char *r_colorspace,
+                       size_t r_colorspace_maxncpy)
+{
+  using namespace OIIO;
+  if (std::getenv("BLENDER_TEX_STREAM_TILE_DEBUG") != nullptr) {
+    ImBuf *tile = IMB_load_tx_tile(filepath, mip, 0, 0, flags);
+    if (tile != nullptr) {
+      std::fprintf(stderr, "TX_TILE %s mip=%d tile=%dx%d\n", filepath, mip, tile->x, tile->y);
+      IMB_freeImBuf(tile);
+    }
+    else {
+      std::fprintf(stderr, "TX_TILE %s mip=%d failed\n", filepath, mip);
+    }
+  }
+
+  unique_ptr<ImageInput> in = ImageInput::open(filepath);
+  if (!in) {
+    return nullptr;
+  }
+  if (mip != 0 && !in->seek_subimage(0, mip)) {
+    return nullptr;
+  }
+
+  ReadContext ctx{nullptr, 0, "", IMB_FTYPE_TIF, flags};
+  ImFileColorSpace colorspace;
+  ImBuf *ibuf = get_oiio_ibuf(in.get(), ctx, colorspace, mip);
+  if (ibuf == nullptr) {
+    return nullptr;
+  }
+
+  if (r_colorspace != nullptr && r_colorspace_maxncpy > 0) {
+    r_colorspace[0] = '\0';
+    const std::string document = in->spec().get_string_attribute("DocumentName");
+    const std::string key = "colorspace: ";
+    const size_t start = document.find(key);
+    if (start != std::string::npos) {
+      const size_t value_start = start + key.size();
+      const size_t value_end = document.find_first_of("),", value_start);
+      std::string value = document.substr(value_start, value_end - value_start);
+      while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) {
+        value.pop_back();
+      }
+      std::strncpy(r_colorspace, value.c_str(), r_colorspace_maxncpy - 1);
+      r_colorspace[r_colorspace_maxncpy - 1] = '\0';
+    }
+  }
+
+  return ibuf;
+}
+
+ImBuf *IMB_load_tx_tile(
+    const char *filepath, int mip, int tile_x, int tile_y, ImBufFlags flags)
+{
+  using namespace OIIO;
+  unique_ptr<ImageInput> in = ImageInput::open(filepath);
+  if (!in) {
+    return nullptr;
+  }
+  if (mip != 0 && !in->seek_subimage(0, mip)) {
+    return nullptr;
+  }
+
+  const ImageSpec &spec = in->spec();
+  if (spec.tile_width <= 0 || spec.tile_height <= 0) {
+    return nullptr;
+  }
+  const int width = spec.tile_width;
+  const int height = spec.tile_height;
+  const int channels = std::min(4, spec.nchannels);
+  if (channels < 1) {
+    return nullptr;
+  }
+
+  const bool is_float = spec.format.basesize() > 1;
+  const ImBufFlags format_flag = (is_float ? ImBufFlags::FloatData : ImBufFlags::ByteData) |
+                                 ImBufFlags::UninitializedPixels;
+  ImBuf *ibuf = IMB_allocImBuf(width, height, flags | format_flag);
+  if (ibuf == nullptr) {
+    return nullptr;
+  }
+
+  const stride_t xstride = (is_float ? sizeof(float) : sizeof(uchar)) * 4;
+  const stride_t ystride = xstride * width;
+  const TypeDesc format = is_float ? TypeDesc::FLOAT : TypeDesc::UINT8;
+  uchar *rect = is_float ? reinterpret_cast<uchar *>(ibuf->float_data_for_write()) :
+                           reinterpret_cast<uchar *>(ibuf->byte_data_for_write());
+  void *data = rect + (stride_t(height) - 1) * ystride;
+
+  const bool ok = in->read_tile(tile_x * width,
+                                tile_y * height,
+                                0,
+                                format,
+                                data,
+                                xstride,
+                                -ystride,
+                                AutoStride);
+  if (!ok) {
+    IMB_freeImBuf(ibuf);
+    return nullptr;
+  }
+
+  const float alpha_float = 1.0f;
+  const uchar alpha_byte = 0xFF;
+  if (is_float) {
+    fill_all_channels<float>(
+        reinterpret_cast<float *>(rect), width, height, channels, alpha_float);
+  }
+  else {
+    fill_all_channels<uchar>(
+        reinterpret_cast<uchar *>(rect), width, height, channels, alpha_byte);
+  }
   return ibuf;
 }
 
@@ -547,4 +670,21 @@ ImageSpec imb_create_write_spec(const WriteContext &ctx, int file_channels, Type
 }
 
 }  // namespace imbuf
+
+ImBuf *IMB_load_tx_mip(const char *filepath,
+                       int mip,
+                       ImBufFlags flags,
+                       char *r_colorspace,
+                       size_t r_colorspace_maxncpy)
+{
+  return imbuf::IMB_load_tx_mip(
+      filepath, mip, flags, r_colorspace, r_colorspace_maxncpy);
+}
+
+ImBuf *IMB_load_tx_tile(
+    const char *filepath, int mip, int tile_x, int tile_y, ImBufFlags flags)
+{
+  return imbuf::IMB_load_tx_tile(filepath, mip, tile_x, tile_y, flags);
+}
+
 }  // namespace blender

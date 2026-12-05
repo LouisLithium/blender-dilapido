@@ -169,6 +169,8 @@ constexpr StringRefNull root_bendiness = "puncliga_root_bendiness";
 constexpr StringRefNull linear_damping = "puncliga_linear_damping";
 constexpr StringRefNull angular_damping = "puncliga_angular_damping";
 constexpr StringRefNull pin = "puncliga_pin";
+constexpr StringRefNull pin_weight = "puncliga_pin_weight";
+constexpr StringRefNull pin_target = "puncliga_pin_target";
 constexpr StringRefNull pin_rotation = "puncliga_pin_rotation";
 constexpr StringRefNull rest_position = "puncliga_rest_position";
 constexpr StringRefNull self_collision = "puncliga_self_collision";
@@ -178,6 +180,7 @@ constexpr StringRefNull hair_contact_thickness = "puncliga_hair_contact_thicknes
 constexpr StringRefNull same_strand_collision = "puncliga_same_strand_collision";
 constexpr StringRefNull guide_tether = "puncliga_guide_tether";
 constexpr StringRefNull tether_compliance = "puncliga_tether_compliance";
+constexpr StringRefNull guide_tether_two_way = "puncliga_guide_tether_two_way";
 constexpr StringRefNull shape_matching = "puncliga_shape_matching";
 constexpr StringRefNull shape_group = "puncliga_shape_group";
 constexpr StringRefNull shape_stiffness = "puncliga_shape_stiffness";
@@ -271,6 +274,22 @@ static void node_declare(NodeDeclarationBuilder &b)
         .description(
             "Random per particle speed variation (fraction of the emitted velocity). A small value "
             "smears the discrete batches of `Per Frame` into a continuous stream");
+    /* A weight, not a switch: the solver blends the solved position towards the animated (input)
+     * position by this value, so a piece can be partly simulated and partly attached to its
+     * animation. 1 is a hard pin, 0 is fully simulated. */
+    panel.add_input<decl::Float>("Pin"_ustr)
+        .default_value(0.0f)
+        .min(0.0f)
+        .max(1.0f)
+        .structure_type(StructureType::Field)
+        .description(
+            "How much every point follows its animated (input) position instead of the simulation: "
+            "0 is fully simulated, 1 is fully attached to the animation, values in between blend "
+            "the solved position towards the animation every frame. This is what makes a piece "
+            "partly simulated and partly animated (a vertex group works as a field)");
+    panel.add_input<decl::Bool>("Invert Pin"_ustr)
+        .default_value(false)
+        .description("Use `1 - Pin` instead, i.e. attach the points where `Pin` is 0");
   }
   {
     auto &panel = b.add_panel("Cloth"_ustr).default_closed(false);
@@ -303,16 +322,6 @@ static void node_declare(NodeDeclarationBuilder &b)
         .subtype(PROP_DISTANCE)
         .usage_by_menu("Type"_ustr, cloth)
         .description("Extra distance kept between two colliding points, on top of their radii");
-    panel.add_input<decl::Float>("Pin"_ustr)
-        .default_value(0.0f)
-        .min(0.0f)
-        .structure_type(StructureType::Field)
-        .usage_by_menu("Type"_ustr, cloth)
-        .description("Points where this is above 0.5 are pinned (a vertex group works)");
-    panel.add_input<decl::Bool>("Invert Pin"_ustr)
-        .default_value(false)
-        .usage_by_menu("Type"_ustr, cloth)
-        .description("Pin the points where `Pin` is below 0.5 instead");
     panel.add_input<decl::Bool>("Tear"_ustr)
         .default_value(false)
         .usage_by_menu("Type"_ustr, cloth)
@@ -517,6 +526,14 @@ static void node_declare(NodeDeclarationBuilder &b)
         .description(
             "Softness of the guide tether (XPBD compliance in m/N). Zero keeps the rest offset "
             "rigidly; a small value (1e-5 to 1e-3) lets collisions and motion stretch it");
+    panel.add_input<decl::Bool>("Tether Two Way"_ustr)
+        .default_value(true)
+        .usage_by_menu("Type"_ustr, hair)
+        .description(
+            "Let a push on a child move its guide back (two way, the precise setting). Turn this "
+            "off for a cheaper one way tether: the guides drive the children but the children "
+            "cannot affect the guides, which is enough when the children do not need to push the "
+            "guide hair");
     panel.add_input<decl::Float>("Hair Thickness"_ustr)
         .default_value(0.002f)
         .min(0.0f)
@@ -533,17 +550,6 @@ static void node_declare(NodeDeclarationBuilder &b)
         .default_value(true)
         .usage_by_menu("Type"_ustr, hair)
         .description("Pin the rotation of the root points as well");
-    panel.add_input<decl::Float>("Hair Pin"_ustr)
-        .default_value(0.0f)
-        .min(0.0f)
-        .structure_type(StructureType::Field)
-        .usage_by_menu("Type"_ustr, hair)
-        .description(
-            "Additional points to pin (a vertex group works). The roots are pinned by `Root Pin`");
-    panel.add_input<decl::Bool>("Hair Invert Pin"_ustr)
-        .default_value(false)
-        .usage_by_menu("Type"_ustr, hair)
-        .description("Pin the points where `Hair Pin` is below 0.5 instead");
   }
   {
     auto &panel = b.add_panel("Rigid"_ustr).default_closed(false);
@@ -768,9 +774,13 @@ static void write_grain_clump_state(GeometrySet &geometry)
 }
 
 /**
- * Evaluates the `Pin` field and stores the result, together with the rest positions of the pinned
- * points. Both are plain attributes, so the constraint bundles of the asset can read them the same
- * way they read the rest lengths.
+ * Evaluates the `Pin` field and stores it as a *weight*: `puncliga_pin_weight` (0..1) is how much
+ * the point follows its animated position instead of the simulation, `puncliga_pin` is the hard
+ * switch for the `Pin Positions` constraint of the asset (weight 1), and `puncliga_pin_target` is
+ * the current position, which the asset overwrites every frame with the live (animated) pose.
+ *
+ * The rest positions are only written for the types that need a rest lattice (cloth, hair); a soft
+ * body writes them itself and a rigid piece takes them before the shape matching.
  */
 static void write_pin_data(bke::MutableAttributeAccessor attributes,
                            const int points_num,
@@ -780,38 +790,57 @@ static void write_pin_data(bke::MutableAttributeAccessor attributes,
                            const bool invert,
                            const bool root_pin,
                            const bool root_rotation_pin,
-                           const bool write_rotation_pin)
+                           const bool write_rotation_pin,
+                           const bool write_rest_positions)
 {
   bke::SpanAttributeWriter<bool> pinned = attributes.lookup_or_add_for_write_only_span<bool>(
       attribute_names::pin, AttrDomain::Point);
-  bke::SpanAttributeWriter<float3> pin_positions =
-      attributes.lookup_or_add_for_write_only_span<float3>(attribute_names::rest_position,
+  bke::SpanAttributeWriter<float> pin_weight =
+      attributes.lookup_or_add_for_write_only_span<float>(attribute_names::pin_weight,
+                                                          AttrDomain::Point);
+  bke::SpanAttributeWriter<float3> pin_target =
+      attributes.lookup_or_add_for_write_only_span<float3>(attribute_names::pin_target,
                                                            AttrDomain::Point);
-  /* The plain `rest_position` name as well, so every piece of the simulation has its rest pose under
-   * the same name (a soft body writes it too). Post processing needs it: `Point Deform` takes the
-   * rest lattice as an input, and that lattice is the simulated geometry with `position` replaced by
-   * `rest_position`. */
-  bke::SpanAttributeWriter<float3> plain_rest =
-      attributes.lookup_or_add_for_write_only_span<float3>("rest_position", AttrDomain::Point);
+  bke::SpanAttributeWriter<float3> rest_position;
+  bke::SpanAttributeWriter<float3> plain_rest;
+  if (write_rest_positions) {
+    rest_position = attributes.lookup_or_add_for_write_only_span<float3>(
+        attribute_names::rest_position, AttrDomain::Point);
+    /* The plain `rest_position` name as well, so every piece of the simulation has its rest pose
+     * under the same name (a soft body writes it too). Post processing needs it: `Point Deform`
+     * takes the rest lattice as an input, and that lattice is the simulated geometry with
+     * `position` replaced by `rest_position`. */
+    plain_rest = attributes.lookup_or_add_for_write_only_span<float3>("rest_position",
+                                                                     AttrDomain::Point);
+  }
   bke::SpanAttributeWriter<bool> rotation_pinned;
   if (write_rotation_pin) {
     rotation_pinned = attributes.lookup_or_add_for_write_only_span<bool>(
         attribute_names::pin_rotation, AttrDomain::Point);
   }
   for (const int i : IndexRange(points_num)) {
-    const bool above = pin_values[i] > 0.5f;
-    const bool field_pinned = invert ? !above : above;
     const bool root = root_pin && is_root[i];
-    pinned.span[i] = root || field_pinned;
+    const float value = math::clamp(invert ? 1.0f - pin_values[i] : pin_values[i], 0.0f, 1.0f);
+    /* A root is fully attached to its animation, which is what keeps a strand on the scalp. */
+    const float weight = root ? 1.0f : value;
+    pin_weight.span[i] = weight;
+    pinned.span[i] = weight >= 0.999f;
+    pin_target.span[i] = positions[i];
     if (rotation_pinned) {
       rotation_pinned.span[i] = root_rotation_pin && is_root[i];
     }
-    pin_positions.span[i] = positions[i];
-    plain_rest.span[i] = positions[i];
+    if (rest_position) {
+      rest_position.span[i] = positions[i];
+      plain_rest.span[i] = positions[i];
+    }
   }
   pinned.finish();
-  pin_positions.finish();
-  plain_rest.finish();
+  pin_weight.finish();
+  pin_target.finish();
+  if (rest_position) {
+    rest_position.finish();
+    plain_rest.finish();
+  }
   if (rotation_pinned) {
     rotation_pinned.finish();
   }
@@ -845,7 +874,58 @@ static void write_pin_mesh(GeometrySet &geometry,
                  invert,
                  false,
                  false,
-                 false);
+                 false,
+                 true);
+}
+
+/**
+ * Writes the pin weight and target for a type that has no pin constraint of its own (fluid, soft
+ * body, rigid pieces, grains). The solver blends the solved position towards the target, so the
+ * value alone decides between simulation and animation.
+ */
+static void write_pin_all(GeometrySet &geometry,
+                          const fn::Field<float> &pin_field,
+                          const bool invert)
+{
+  const auto write = [&](bke::MutableAttributeAccessor attributes,
+                         const fn::FieldContext &field_context,
+                         const int points_num,
+                         const Span<float3> positions) {
+    if (points_num == 0) {
+      return;
+    }
+    fn::FieldEvaluator evaluator{field_context, points_num};
+    evaluator.add(pin_field);
+    evaluator.evaluate();
+    const VArray<float> pin_values = evaluator.get_evaluated<float>(0);
+    const Array<bool> is_root(points_num, false);
+    write_pin_data(attributes,
+                   points_num,
+                   pin_values,
+                   positions,
+                   is_root,
+                   invert,
+                   false,
+                   false,
+                   false,
+                   false);
+  };
+  if (Mesh *mesh = geometry.get_mesh_for_write()) {
+    const bke::GeometryFieldContext field_context{*mesh, bke::AttrDomain::Point};
+    write(mesh->attributes_for_write(), field_context, mesh->verts_num, mesh->vert_positions());
+  }
+  if (PointCloud *pointcloud = geometry.get_pointcloud_for_write()) {
+    const bke::GeometryFieldContext field_context{*pointcloud};
+    write(pointcloud->attributes_for_write(),
+          field_context,
+          pointcloud->totpoint,
+          pointcloud->positions());
+  }
+  if (Curves *curves_id = geometry.get_curves_for_write()) {
+    bke::CurvesGeometry &curves = curves_id->geometry.wrap();
+    const bke::CurvesFieldContext field_context{curves, bke::AttrDomain::Point};
+    write(curves.attributes_for_write(), field_context, curves.points_num(), curves.positions());
+  }
 }
 
 /**
@@ -890,6 +970,7 @@ static void write_pin_curves(GeometrySet &geometry,
                  invert,
                  root_pin,
                  root_rotation_pin,
+                 true,
                  true);
 }
 
@@ -1298,6 +1379,16 @@ static void node_geo_exec(GeoNodeExecParams params)
   write_uniform<float>(geometry, "static_friction", bke::AttrDomain::Point, friction);
   write_uniform<float>(geometry, "dynamic_friction", bke::AttrDomain::Point, friction);
 
+  /* The pin is a per point weight for every type; the cloth and the hair write their rest positions
+   * along with it (the other types write them in their own branch). */
+  const fn::Field<float> pin_field = params.extract_input<Field<float>>("Pin"_ustr);
+  const bool invert_pin = params.get_input<bool>("Invert Pin"_ustr);
+  if (type == int(PuncligaType::Fluid) || type == int(PuncligaType::SoftBody) ||
+      type == int(PuncligaType::Rigid) || type == int(PuncligaType::Grain))
+  {
+    write_pin_all(geometry, pin_field, invert_pin);
+  }
+
   switch (PuncligaType(type)) {
     case PuncligaType::Cloth: {
       const float stretchiness = params.get_input<float>("Stretchiness"_ustr);
@@ -1319,8 +1410,7 @@ static void node_geo_exec(GeoNodeExecParams params)
                            attribute_names::contact_thickness,
                            bke::AttrDomain::Point,
                            params.get_input<float>("Contact Thickness"_ustr));
-      const bool invert = params.get_input<bool>("Invert Pin"_ustr);
-      write_pin_mesh(geometry, params.extract_input<Field<float>>("Pin"_ustr), invert);
+      write_pin_mesh(geometry, pin_field, invert_pin);
       if (Mesh *mesh = geometry.get_mesh_for_write()) {
         write_cloth_tear(*mesh,
                          params.get_input<bool>("Tear"_ustr),
@@ -1375,14 +1465,18 @@ static void node_geo_exec(GeoNodeExecParams params)
                           attribute_names::guide_tether,
                           bke::AttrDomain::Point,
                           params.get_input<bool>("Guide Tether"_ustr));
+      write_uniform<bool>(geometry,
+                          attribute_names::guide_tether_two_way,
+                          bke::AttrDomain::Point,
+                          params.get_input<bool>("Tether Two Way"_ustr));
       write_uniform<float>(geometry,
                            attribute_names::tether_compliance,
                            bke::AttrDomain::Point,
                            params.get_input<float>("Tether Compliance"_ustr));
       write_hair_inertia(geometry, mass);
       write_pin_curves(geometry,
-                       params.extract_input<Field<float>>("Hair Pin"_ustr),
-                       params.get_input<bool>("Hair Invert Pin"_ustr),
+                       pin_field,
+                       invert_pin,
                        params.get_input<bool>("Root Pin"_ustr),
                        params.get_input<bool>("Root Rotation Pin"_ustr));
       break;

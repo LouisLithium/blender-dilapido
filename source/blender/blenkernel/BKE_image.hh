@@ -91,6 +91,49 @@ struct ImageRuntime {
   /* The image's current update count. See deg::set_id_update_count for more information. */
   uint64_t update_count = 0;
 
+  /* Texture streaming: stable index used by the EEVEE material feedback buffer. */
+  uint32_t gpu_info_index = uint32_t(-1);
+  /* Mip level currently resident in the streaming GPU texture. -1 means not streaming. */
+  int gpu_stream_lod = -1;
+  /* Final-pass LOD is locked after the first sync so it cannot change between
+   * samples of a single offline render. -1 means not locked. */
+  int gpu_stream_lod_final = -1;
+  int gpu_stream_lod_pending = -1;
+  int gpu_stream_lod_pending_frames = 0;
+  /* Full resolution of the source image, cached to avoid loading the ImBuf just
+   * to convert feedback density to a mip level. */
+  int gpu_stream_width = 0;
+  int gpu_stream_height = 0;
+  /* Generation of the global "Simplify > Texture Resolution" scale that this
+   * GPU texture was uploaded with. Used to invalidate textures when the scale
+   * (viewport vs render) changes. */
+  uint32_t gpu_res_gen = 0;
+  /* Viewport streaming: an upload slot was already reserved for the next
+   * texture recreation, so the upload loop must not take another slot. */
+  uint32_t gpu_stream_upload_reserved = 0;
+  /* Double-buffered viewport image cache. `gputexture` is the front (bound by
+   * materials); new LODs are prepared in `gputexture_back` and swapped in at the
+   * start of a frame, so a live material never sees a missing texture. */
+  gpu::Texture *gputexture_back[/*TEXTARGET_COUNT*/ 3][2] = {};
+  int gpu_stream_back_lod = -1;
+  uint32_t gpu_stream_swap_pending = 0;
+  /* Approximate VRAM used by the resident streaming mip chain, for the global budget. */
+  int64_t gpu_stream_bytes = 0;
+  /* Last feedback density, persisted across EEVEE instances so offline renders
+   * can refine over several frames. */
+  uint32_t gpu_stream_density = 0;
+  /* Snapshot of the pre-pass density used by the final offline pass. */
+  uint32_t gpu_stream_density_final = 0;
+  /* Coarse 32x32 visible-tile bitmask from the previous frame. */
+  uint32_t gpu_stream_tiles[32] = {};
+  /* Page-table state populated by the VT prototype. */
+  uint32_t gpu_vt_enabled = 0;
+  uint32_t gpu_vt_grid_x = 0;
+  uint32_t gpu_vt_grid_y = 0;
+  uint32_t gpu_vt_mip = 0;
+  /* Whole-image 256px mip tail in the independent tail atlas. */
+  uint32_t gpu_vt_tail_ready = 0;
+
   float view_offset[2] = {};
   float view_zoom = 1.0f;
 };
@@ -695,12 +738,80 @@ struct ImageGPUTextures {
 
 ImageGPUTextures BKE_image_get_gpu_material_texture(Image *image,
                                                     ImageUser *iuser,
-                                                    const bool use_tile_mapping);
+                                                    const bool use_tile_mapping,
+                                                    const uint32_t density_q = uint32_t(-1));
 
 /* Same as BKE_image_get_gpu_material_texture but will not load the texture if it isn't already. */
 ImageGPUTextures BKE_image_get_gpu_material_texture_try(Image *image,
                                                         ImageUser *iuser,
-                                                        const bool use_tile_mapping);
+                                                        const bool use_tile_mapping,
+                                                        const uint32_t density_q = uint32_t(-1));
+
+/* Force a mip level for the next render pass. -1 restores the env/default behavior.
+ * Used by the offline coarse pre-pass. */
+void BKE_image_texture_streaming_set_forced_lod(int lod);
+void BKE_image_texture_streaming_set_enabled(bool enabled);
+void BKE_image_texture_streaming_set_budget_mb(int budget_mb);
+/* Global texture resolution scale from Simplify (1.0 = full resolution). All
+ * image GPU textures are recreated when the effective scale changes. */
+void BKE_image_texture_streaming_set_resolution_scale(float scale);
+/* Current generation of the resolution/streaming mode. Bumped whenever cached
+ * image GPU textures must be recreated. */
+/* True while EEVEE renders the interactive viewport (as opposed to F12). */
+void BKE_image_texture_streaming_set_viewport(bool is_viewport);
+/* Start of an interactive viewport frame: reset the per-frame upload budget and
+ * release textures that have been retired for long enough. */
+void BKE_image_texture_streaming_begin_viewport_frame(bool interactive);
+/* Per-frame viewport upload budget: returns false when this frame's budget is
+ * spent. */
+bool BKE_image_texture_streaming_viewport_take_upload_slot();
+/* Double-buffered viewport LOD changes: one back-texture preparation per frame. */
+bool BKE_image_texture_streaming_viewport_take_back_slot();
+bool BKE_image_texture_streaming_viewport_swap_pending();
+bool BKE_image_texture_streaming_viewport_progressive();
+/* Viewport double-buffered streaming tuning. */
+void BKE_image_texture_streaming_set_viewport_backs(int backs);
+void BKE_image_texture_streaming_set_viewport_start_lod(int lod);
+void BKE_image_texture_streaming_viewport_mark_work();
+/* Keep a texture alive for a few frames, then destroy it at a safe boundary. */
+void BKE_image_texture_streaming_retire_texture(gpu::Texture *texture);
+bool BKE_image_texture_streaming_enabled();
+void BKE_image_texture_streaming_clear_prefetch();
+void BKE_image_texture_streaming_trim_budget();
+void BKE_image_texture_streaming_invalidate_all();
+void BKE_image_texture_streaming_reset_final_lod();
+void BKE_image_texture_streaming_snapshot_density();
+void BKE_image_texture_streaming_reset_density();
+void BKE_image_texture_streaming_set_final_pass(bool final_pass);
+bool BKE_image_texture_streaming_final_pass();
+void BKE_image_texture_streaming_staging_begin_frame();
+void BKE_image_texture_streaming_staging_finish_uploads();
+bool BKE_image_texture_streaming_mip_ready(Image *image,
+                                           ImageUser *iuser,
+                                           uint32_t density_q);
+
+/** Runtime statistics for the mip streaming cache. */
+struct ImageTextureStreamingStats {
+  int64_t resident_bytes;
+  int64_t peak_bytes;
+  int64_t budget_bytes;
+  int resident_textures;
+  int evictions;
+  int prefetch_jobs;
+  int prefetch_ready;
+  int staged_uploads;
+  int udim_tx_tiles;
+  int udim_scaled_tiles;
+  int lod_bias;
+};
+
+ImageTextureStreamingStats BKE_image_texture_streaming_stats();
+
+/* VT prototype resources. May be nullptr when the page table is disabled. */
+bool BKE_image_texture_streaming_page_table_enabled();
+gpu::Texture *BKE_image_texture_streaming_atlas_texture();
+gpu::Texture *BKE_image_texture_streaming_page_table_texture();
+gpu::Texture *BKE_image_texture_streaming_tail_atlas_texture();
 
 /**
  * Is the alpha of the `gpu::Texture` for a given image/ibuf premultiplied.

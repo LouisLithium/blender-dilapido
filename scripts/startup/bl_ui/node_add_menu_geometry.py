@@ -1095,7 +1095,9 @@ class NODE_MT_gn_dilapido_rbd_base(node_add_menu.NodeMenu):
         layout = self.layout
         self.node_operator(layout, "GeometryNodeVoronoiFracture")
         self.node_operator(layout, "GeometryNodeRBDConstraintFromPieces")
+        self.node_operator(layout, "GeometryNodeRBDJoint")
         self.node_operator(layout, "GeometryNodeRBDConstraintLines")
+        self.node_operator(layout, "GeometryNodeRBDVehicleController")
         self.node_operator(layout, "GeometryNodeFractureCluster")
         layout.separator()
         self.node_operator(layout, "GeometryNodeInitRigidBody")
@@ -1125,6 +1127,7 @@ class NODE_MT_gn_dilapido_puncliga_base(node_add_menu.NodeMenu):
     def draw(self, context):
         layout = self.layout
         self.node_operator(layout, "GeometryNodeInitPuncligaData")
+        self.node_operator(layout, "GeometryNodePuncligaGlue")
         self.node_operator(layout, "GeometryNodePuncligaSpherePacking")
         self.node_operator(layout, "GeometryNodeTetrahedralize")
         layout.separator()

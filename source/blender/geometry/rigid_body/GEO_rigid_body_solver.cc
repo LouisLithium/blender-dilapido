@@ -31,6 +31,7 @@
 #include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
@@ -41,6 +42,7 @@
 #include <Jolt/Physics/Constraints/FixedConstraint.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/SixDOFConstraint.h>
+#include <Jolt/Physics/Constraints/SliderConstraint.h>
 #include <Jolt/Physics/Constraints/SpringSettings.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/PhysicsSystem.h>
@@ -195,78 +197,99 @@ RefConst<Shape> make_body_shape(const BodyShape &shape,
     }
     case ShapeType::ConvexHull: {
       if (shape.points_count >= 4) {
-        /* A flat island (a single quad, a wall without thickness, the remains of an open mesh)
-         * would only be inflated by the convex radius, which is far too thin to be hit reliably:
-         * such a body tunnels through everything. Give it a minimum thickness by using a solid box
-         * instead (checked below). */
-        float3 flat_min(FLT_MAX, FLT_MAX, FLT_MAX);
-        float3 flat_max(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+        /* The node already gave a sheet its collision thickness: `Voronoi Fracture` in *shell mode*
+         * produces open surface patches, and the node extrudes such a piece along its own surface
+         * normal (see `collect_body_shapes`). A bounding box must not be used here: the AABB of a
+         * Voronoi cell covers its neighbours, so coplanar shell pieces overlapped and the contact
+         * solver pushed them apart (visible gaps between the pieces). */
+        constexpr float convex_radius = 0.002f;
+
+        JPH::Array<Vec3> points;
+        points.reserve(shape.points_count);
         for (const int i : IndexRange(shape.points_count)) {
           const float3 &p = shape_points[shape.points_start + i];
-          flat_min.x = std::min(flat_min.x, p.x);
-          flat_min.y = std::min(flat_min.y, p.y);
-          flat_min.z = std::min(flat_min.z, p.z);
-          flat_max.x = std::max(flat_max.x, p.x);
-          flat_max.y = std::max(flat_max.y, p.y);
-          flat_max.z = std::max(flat_max.z, p.z);
+          points.push_back(Vec3(p.x, p.y, p.z));
         }
-        const float3 flat_extents = flat_max - flat_min;
-        const float largest_extent = std::max({flat_extents.x, flat_extents.y, flat_extents.z});
-        const float smallest_extent = std::min({flat_extents.x, flat_extents.y, flat_extents.z});
-        const bool is_flat = smallest_extent < std::max(0.004f, largest_extent * 0.02f);
-        if (!is_flat) {
-          /* The convex radius inflates the shape, but neighbouring fragments were cut apart and
-           * their faces coincide: without compensating, adjacent pieces overlap by twice the
-           * radius and the contact solver pushes them apart as soon as the simulation starts (the
-           * pieces visibly "pop" on the first frame). Scale the points inwards so the collision
-           * surface stays where the fragment geometry is. */
-          constexpr float convex_radius = 0.002f;
-          JPH::Array<Vec3> points;
-          points.reserve(shape.points_count);
-          float max_extent = 0.0f;
-          for (const int i : IndexRange(shape.points_count)) {
-            const float3 &p = shape_points[shape.points_start + i];
-            const Vec3 point(p.x, p.y, p.z);
-            max_extent = std::max(max_extent, point.Length());
-            points.push_back(point);
-          }
-          if (max_extent > convex_radius) {
-            const float scale = (max_extent - convex_radius) / max_extent;
-            for (Vec3 &point : points) {
-              point *= scale;
-            }
-          }
-          /* Jolt builds the hull with a fixed 1 mm accuracy, which is impossible for a long or a
-           * very thin piece (a splinter of a large object, or a piece of a shell): the build failed
-           * and the body fell back to its bounding box, so e.g. a 30 m long 4 cm thin shell piece
-           * became a solid half meter thick box that blasted every small fragment around it. The
-           * tolerance has to grow with the size of the piece.
-           * Note that `ShapeSettings::Create()` caches its result, so every attempt needs a fresh
-           * settings object (retrying on the same one returns the cached failure). */
-          const float tolerances[] = {std::max(1.0e-3f, max_extent * 1.0e-3f),
-                                      std::max(1.0e-2f, max_extent * 1.0e-2f),
-                                      std::max(5.0e-2f, max_extent * 5.0e-2f)};
-          for (const float hull_tolerance : tolerances) {
-            ConvexHullShapeSettings settings(points, convex_radius);
-            settings.mHullTolerance = hull_tolerance;
-            const ShapeSettings::ShapeResult result = settings.Create();
-            if (!result.HasError()) {
-              return result.Get();
-            }
-            if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
-              printf("RBD_DEBUG convex hull failed (%d points, tolerance %.4f): %s\n",
-                     shape.points_count,
-                     double(hull_tolerance),
-                     result.GetError().c_str());
-            }
+
+        /* The convex radius inflates the shape, but neighbouring fragments were cut apart and their
+         * faces coincide: without compensating, adjacent pieces overlap by twice the radius and the
+         * contact solver pushes them apart as soon as the simulation starts (the pieces visibly
+         * "pop" on the first frame). Shrink the points about the *centre of the piece*, not about the
+         * body origin: the origin of a fragment is the centre of its Voronoi cell, which for a shell
+         * piece lies off the surface, so scaling about the origin only compensated along the radial
+         * direction. The piece stayed inflated inside its own plane, the neighbouring pieces
+         * overlapped by up to twice the radius, and `Ignore Initial Overlap` (which compares against
+         * the actual penetration) then took those pairs out of collision for good - the fragments
+         * looked glued together. */
+        Vec3 center = Vec3::sZero();
+        for (const Vec3 &point : points) {
+          center += point;
+        }
+        center /= float(points.size());
+        float max_extent = 0.0f;
+        for (const Vec3 &point : points) {
+          max_extent = std::max(max_extent, (point - center).Length());
+        }
+        if (max_extent > convex_radius) {
+          const float scale = (max_extent - convex_radius) / max_extent;
+          for (Vec3 &point : points) {
+            point = center + (point - center) * scale;
           }
         }
-        else if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
-          printf("RBD_DEBUG flat body (%d points, extents %.3f/%.3f/%.3f), using a box\n",
-                 shape.points_count,
-                 double(flat_extents.x),
-                 double(flat_extents.y),
-                 double(flat_extents.z));
+        if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
+          Vec3 local_lo(1.0e9f, 1.0e9f, 1.0e9f), local_hi(-1.0e9f, -1.0e9f, -1.0e9f);
+          for (const Vec3 &p : points) {
+            local_lo = Vec3(std::min(local_lo.GetX(), p.GetX()),
+                            std::min(local_lo.GetY(), p.GetY()),
+                            std::min(local_lo.GetZ(), p.GetZ()));
+            local_hi = Vec3(std::max(local_hi.GetX(), p.GetX()),
+                            std::max(local_hi.GetY(), p.GetY()),
+                            std::max(local_hi.GetZ(), p.GetZ()));
+          }
+          printf("RBD_DEBUG hull %d pts extents %.3f/%.3f/%.3f origin offset %.3f/%.3f/%.3f\n",
+                 int(points.size()),
+                 double(local_hi.GetX() - local_lo.GetX()),
+                 double(local_hi.GetY() - local_lo.GetY()),
+                 double(local_hi.GetZ() - local_lo.GetZ()),
+                 double(center.GetX()),
+                 double(center.GetY()),
+                 double(center.GetZ()));
+        }
+
+        /* The convex radius inflates the shape, but neighbouring fragments were cut apart and
+         * their faces coincide: without compensating, adjacent pieces overlap by twice the radius
+         * and the contact solver pushes them apart as soon as the simulation starts (the pieces
+         * visibly "pop" on the first frame). Scale the points inwards so the collision surface stays
+         * where the fragment geometry is. */
+        if (max_extent > convex_radius) {
+          const float scale = (max_extent - convex_radius) / max_extent;
+          for (Vec3 &point : points) {
+            point *= scale;
+          }
+        }
+        /* Jolt builds the hull with a fixed 1 mm accuracy, which is impossible for a long or a
+         * very thin piece (a splinter of a large object, or a piece of a shell): the build failed
+         * and the body fell back to its bounding box, so e.g. a 30 m long 4 cm thin shell piece
+         * became a solid half meter thick box that blasted every small fragment around it. The
+         * tolerance has to grow with the size of the piece.
+         * Note that `ShapeSettings::Create()` caches its result, so every attempt needs a fresh
+         * settings object (retrying on the same one returns the cached failure). */
+        const float tolerances[] = {std::max(1.0e-3f, max_extent * 1.0e-3f),
+                                    std::max(1.0e-2f, max_extent * 1.0e-2f),
+                                    std::max(5.0e-2f, max_extent * 5.0e-2f)};
+        for (const float hull_tolerance : tolerances) {
+          ConvexHullShapeSettings settings(points, convex_radius);
+          settings.mHullTolerance = hull_tolerance;
+          const ShapeSettings::ShapeResult result = settings.Create();
+          if (!result.HasError()) {
+            return result.Get();
+          }
+          if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
+            printf("RBD_DEBUG convex hull failed (%d points, tolerance %.4f): %s\n",
+                   int(points.size()),
+                   double(hull_tolerance),
+                   result.GetError().c_str());
+          }
         }
       }
       /* A body without a usable shape collides with nothing at all, so it would fall straight
@@ -314,6 +337,26 @@ RefConst<Shape> make_body_shape(const BodyShape &shape,
         }
       }
       return capsule;
+    }
+    case ShapeType::Cylinder: {
+      const float radius = std::max(shape.cylinder_radius, 1.0e-3f);
+      const float half_height = std::max(shape.cylinder_half_height, 0.0f);
+      RefConst<Shape> cylinder = new CylinderShape(half_height, radius);
+      if (math::length_squared(shape.local_offset) > 1.0e-12f) {
+        RotatedTranslatedShapeSettings settings(Vec3(shape.local_offset.x,
+                                                     shape.local_offset.y,
+                                                     shape.local_offset.z),
+                                                Quat::sIdentity(),
+                                                cylinder.GetPtr());
+        const ShapeSettings::ShapeResult result = settings.Create();
+        if (!result.HasError()) {
+          return result.Get();
+        }
+        if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
+          printf("RBD_DEBUG cylinder offset failed: %s\n", result.GetError().c_str());
+        }
+      }
+      return cylinder;
     }
     case ShapeType::Sphere:
       break;
@@ -511,6 +554,19 @@ struct SolverHandle {
    * rebuilds.
    */
   std::vector<float3> collider_centers;
+  /**
+   * Body pairs that already overlapped when this world was first built, packed as
+   * `(uint64_t(a) << 32) | uint64_t(b)` (see `Ignore Initial Overlap`), together with the
+   * structure signature they were computed for.
+   *
+   * They are *not* recomputed on a rebuild: a rebuild happens whenever the incoming state does not
+   * match the world (scrubbing, a collider that changed, ...), and at that point the fragments of a
+   * settled pile are pressed into each other by more than the tolerance, so recomputing would take
+   * exactly those pairs out of collision - the pile then behaves as if it were glued together.
+   */
+  std::vector<uint64_t> initial_overlap_pairs;
+  uint64_t initial_overlap_signature = 0;
+  bool has_initial_overlap = false;
 };
 static uint64_t hash_mix(uint64_t hash, uint64_t value)
 {
@@ -549,6 +605,8 @@ static uint64_t context_signature(Span<BodyState> bodies,
   /* The animated flag decides the motion type of a body, which is part of the world layout. */
   for (const BodyState &body : bodies) {
     hash = hash_mix(hash, uint64_t(body.animated));
+    hash = hash_mix(hash, uint64_t(std::llround(double(body.friction) * 1.0e4)));
+    hash = hash_mix(hash, uint64_t(std::llround(double(body.restitution) * 1.0e4)));
   }
   hash = hash_mix(hash, uint64_t(std::llround(double(gravity.x) * 1.0e3)));
   hash = hash_mix(hash, uint64_t(std::llround(double(gravity.y) * 1.0e3)));
@@ -623,6 +681,8 @@ static uint64_t context_signature(Span<BodyState> bodies,
     hash = hash_mix(hash, uint64_t(std::llround(double(constraint.hinge_axis.z) * 1.0e4)));
     hash = hash_mix(hash, uint64_t(std::llround(double(constraint.distance_min) * 1.0e4)));
     hash = hash_mix(hash, uint64_t(std::llround(double(constraint.distance_max) * 1.0e4)));
+    hash = hash_mix(hash, uint64_t(std::llround(double(constraint.slider_min) * 1.0e4)));
+    hash = hash_mix(hash, uint64_t(std::llround(double(constraint.slider_max) * 1.0e4)));
     hash = hash_mix(hash, uint64_t(constraint.disable_collision));
   }
   return hash;
@@ -796,6 +856,183 @@ void release_solver_handle(const SolverWorldKey &key)
   std::lock_guard<std::mutex> lock(handle_mutex());
   handle_map().erase(key);
 }
+/**
+ * Apply the per-frame motor settings of every constraint to the live Jolt constraint.
+ *
+ * Motor targets change every frame (throttle, steering, suspension ride height), so they are
+ * deliberately not part of the world signature: updating the existing constraint keeps the warm
+ * started contacts and the already welded rest poses. The settings are applied after the world is
+ * built (or reused) and before the substeps, which is enough for Jolt: the motor is solved in
+ * every `Update`.
+ *
+ * A motor that is switched on also wakes both bodies. Jolt only wakes a body on a contact impulse,
+ * so a parked car would otherwise ignore its throttle because every body is asleep.
+ */
+static void apply_runtime_constraint_settings(const ConstraintDef *constraints,
+                                              const int constraints_num,
+                                              std::vector<ActiveConstraint> &active_constraints,
+                                              BodyInterface &body_interface,
+                                              const BodyLockInterfaceNoLock &lock_interface)
+{
+  const auto force_limit = [](const float value) {
+    /* 0 means "no limit". A finite (but far too large to matter) ceiling is used instead of
+     * FLT_MAX so an accidental huge torque cannot turn a numerical artefact into a rocket. */
+    return value > 0.0f ? value : 1.0e7f;
+  };
+  for (ActiveConstraint &active : active_constraints) {
+    if (active.def_index < 0 || active.def_index >= constraints_num) {
+      continue;
+    }
+    const ConstraintDef &def = constraints[active.def_index];
+    if (!def.enabled) {
+      continue;
+    }
+    const int motor_state = std::clamp(def.motor_state, 0, 2);
+    const float friction = std::max(def.motor_friction, 0.0f);
+    if (motor_state == 0 && friction <= 0.0f) {
+      continue;
+    }
+    const float frequency = std::clamp(def.motor_frequency, 0.0f, 1.0e4f);
+    const float damping = std::clamp(def.motor_damping, 0.0f, 1.0e4f);
+    const float limit = force_limit(def.motor_max_force);
+    if (def.type == 3) {
+      auto *hinge = static_cast<HingeConstraint *>(active.constraint.GetPtr());
+      MotorSettings &motor = hinge->GetMotorSettings();
+      motor.mSpringSettings = SpringSettings(
+          ESpringMode::FrequencyAndDamping, frequency, damping);
+      motor.SetTorqueLimit(limit);
+      hinge->SetMaxFrictionTorque(friction);
+      hinge->SetMotorState(motor_state == 1 ? EMotorState::Velocity
+                                            : (motor_state == 2 ? EMotorState::Position
+                                                                : EMotorState::Off));
+      if (motor_state == 1) {
+        hinge->SetTargetAngularVelocity(def.motor_target);
+      }
+      else if (motor_state == 2) {
+        hinge->SetTargetAngle(def.motor_target);
+      }
+    }
+    else if (def.type == 6) {
+      auto *slider = static_cast<SliderConstraint *>(active.constraint.GetPtr());
+      MotorSettings &motor = slider->GetMotorSettings();
+      /* A suspension spring should not become softer just because its anchor is far from the
+       * chassis center of mass: Jolt's frequency mode uses the constraint's effective mass (which
+       * includes the anchor offset), so a wheel anchor at the corner of a car would need a much
+       * higher frequency than the one the user wants. For a slider position motor the frequency is
+       * therefore interpreted as the natural frequency of the *sprung* body and converted to an
+       * explicit stiffness `k = m * (2 pi f)^2` with `c = 2 zeta sqrt(k m)`. The heavier dynamic
+       * body is the sprung body; a kinematic counterpart is ignored. */
+      float sprung_mass = 0.0f;
+      const auto body_mass = [&](const BodyID id) {
+        const Body *body = lock_interface.TryGetBody(id);
+        if (body == nullptr || body->GetMotionType() != EMotionType::Dynamic) {
+          return 0.0f;
+        }
+        const MotionProperties *motion = body->GetMotionProperties();
+        const float inverse_mass = motion != nullptr ? motion->GetInverseMass() : 0.0f;
+        return inverse_mass > 0.0f ? 1.0f / inverse_mass : 0.0f;
+      };
+      sprung_mass = std::max(body_mass(active.body_a), body_mass(active.body_b));
+      if (motor_state == 2 && frequency > 0.0f && sprung_mass > 0.0f) {
+        const float omega = 2.0f * float(M_PI) * frequency;
+        const float stiffness = sprung_mass * omega * omega;
+        const float damping_coefficient = 2.0f * damping * std::sqrt(stiffness * sprung_mass);
+        motor.mSpringSettings = SpringSettings(
+            ESpringMode::StiffnessAndDamping, stiffness, damping_coefficient);
+      }
+      else {
+        motor.mSpringSettings = SpringSettings(
+            ESpringMode::FrequencyAndDamping, frequency, damping);
+      }
+      motor.SetForceLimit(limit);
+      slider->SetMaxFrictionForce(friction);
+      slider->SetMotorState(motor_state == 1 ? EMotorState::Velocity
+                                             : (motor_state == 2 ? EMotorState::Position
+                                                                 : EMotorState::Off));
+      if (motor_state == 1) {
+        slider->SetTargetVelocity(def.motor_target);
+      }
+      else if (motor_state == 2) {
+        slider->SetTargetPosition(def.motor_target);
+      }
+      if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
+        printf("RBD_DEBUG slider motor state=%d target=%.3f freq=%.3f damp=%.3f limit=%.1f "
+               "pos=%.3f\n",
+               int(motor_state),
+               double(def.motor_target),
+               double(frequency),
+               double(damping),
+               double(limit),
+               double(slider->GetCurrentPosition()));
+        fflush(stdout);
+      }
+    }
+    else {
+      continue;
+    }
+    if (motor_state != 0) {
+      body_interface.ActivateBody(active.body_a);
+      body_interface.ActivateBody(active.body_b);
+    }
+  }
+}
+
+/** Read the hinge angle / slider travel of a constraint into the feedback, for HUDs and controllers.
+ */
+static void read_joint_state(const ConstraintDef &def,
+                             const ActiveConstraint &active,
+                             const BodyLockInterfaceNoLock &lock_interface,
+                             const float substep_delta_time,
+                             ConstraintFeedback &r_feedback)
+{
+  const Body *body_a = lock_interface.TryGetBody(active.body_a);
+  const Body *body_b = lock_interface.TryGetBody(active.body_b);
+  if (body_a == nullptr || body_b == nullptr) {
+    return;
+  }
+  const float inv_dt = 1.0f / std::max(substep_delta_time, 1.0e-6f);
+  if (def.type == 3) {
+    const auto *hinge = static_cast<const HingeConstraint *>(active.constraint.GetPtr());
+    const math::Quaternion frame = def.has_frames ? def.frame_a : math::Quaternion::identity();
+    const float3 local_axis = math::transform_direction(
+        math::from_rotation<float3x3>(frame), def.hinge_axis);
+    const Vec3 world_axis = (body_a->GetRotation() * to_jolt(local_axis)).Normalized();
+    r_feedback.joint_position = hinge->GetCurrentAngle();
+    r_feedback.joint_velocity = (body_b->GetAngularVelocity() - body_a->GetAngularVelocity())
+                                    .Dot(world_axis);
+    r_feedback.joint_force = hinge->GetTotalLambdaMotor() * inv_dt;
+    r_feedback.has_joint_state = true;
+    return;
+  }
+  if (def.type == 6) {
+    const auto *slider = static_cast<const SliderConstraint *>(active.constraint.GetPtr());
+    const math::Quaternion frame = def.has_frames ? def.frame_a : math::Quaternion::identity();
+    const float3 local_axis = math::transform_direction(math::from_rotation<float3x3>(frame),
+                                                        float3(1.0f, 0.0f, 0.0f));
+    const Vec3 world_axis = (body_a->GetRotation() * to_jolt(local_axis)).Normalized();
+    const Vec3 local_a = active.has_anchors ? active.anchor_a : Vec3::sZero();
+    const Vec3 local_b = active.has_anchors ? active.anchor_b : Vec3::sZero();
+    /* `ActiveConstraint::anchor_a/b` are relative to the body origin, not the center of mass. */
+    const RVec3 point_a = body_a->GetPosition() + body_a->GetRotation() * local_a;
+    const RVec3 point_b = body_b->GetPosition() + body_b->GetRotation() * local_b;
+    r_feedback.joint_position = slider->GetCurrentPosition();
+    r_feedback.joint_velocity = (body_b->GetPointVelocity(point_b) -
+                                 body_a->GetPointVelocity(point_a))
+                                    .Dot(world_axis);
+    r_feedback.joint_force = slider->GetTotalLambdaMotor() * inv_dt;
+    r_feedback.has_joint_state = true;
+    if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
+      printf("RBD_DEBUG slider state pos=%.4f vel=%.4f force=%.1f motor=%d target=%.3f\n",
+             double(r_feedback.joint_position),
+             double(r_feedback.joint_velocity),
+             double(r_feedback.joint_force),
+             int(slider->GetMotorState()),
+             double(slider->GetTargetPosition()));
+      fflush(stdout);
+    }
+  }
+}
+
 void simulate_bodies(MutableSpan<BodyState> bodies,
                      Span<BodyShape> shapes,
                      Span<const float3> shape_points,
@@ -1143,6 +1380,13 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
                                          k_layer_moving);
       body_settings.mLinearVelocity = to_jolt(state.linear_velocity);
       body_settings.mAngularVelocity = to_jolt(state.angular_velocity);
+      if (!state.animated && !state.active) {
+        /* An inactive body is a kinematic stand-in; it must not drift because someone left an
+         * initial velocity on it (an inactive wheel with a velocity would otherwise carry the whole
+         * chassis along). Animated bodies keep their velocity: they are moved by `MoveKinematic`. */
+        body_settings.mLinearVelocity = Vec3::sZero();
+        body_settings.mAngularVelocity = Vec3::sZero();
+      }
       /* The mass and the inertia are provided explicitly instead of letting Jolt derive them from
        * the shape: a thin or degenerate piece (a sliver, a shell piece of an open mesh) has a
        * volume of almost zero, so `CalculateInertia` produced an inertia that overflowed to
@@ -1162,6 +1406,13 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
         extents = float3(2.0f * std::max(shape.capsule_radius, 1.0e-3f),
                          length,
                          2.0f * std::max(shape.capsule_radius, 1.0e-3f));
+      }
+      else if (shape.type == ShapeType::Cylinder) {
+        /* Cylinder along local Y; a box inertia from the same extents is a good approximation
+         * (and, unlike the exact tensor, always finite). */
+        extents = float3(2.0f * std::max(shape.cylinder_radius, 1.0e-3f),
+                         2.0f * std::max(shape.cylinder_half_height, 0.0f),
+                         2.0f * std::max(shape.cylinder_radius, 1.0e-3f));
       }
       else if (shape.type == ShapeType::ConvexHull && shape.points_count > 0) {
         float3 min_point(FLT_MAX, FLT_MAX, FLT_MAX);
@@ -1191,8 +1442,8 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
           Vec4(0, body_mass / 12.0f * (extents.x * extents.x + extents.z * extents.z), 0, 0),
           Vec4(0, 0, body_mass / 12.0f * (extents.x * extents.x + extents.y * extents.y), 0),
           Vec4(0, 0, 0, 1));
-      body_settings.mFriction = 0.6f;
-      body_settings.mRestitution = 0.0f;
+      body_settings.mFriction = std::clamp(state.friction, 0.0f, 10.0f);
+      body_settings.mRestitution = std::clamp(state.restitution, 0.0f, 1.0f);
       body_settings.mLinearDamping = std::clamp(state.linear_damping, 0.0f, 1.0f);
       body_settings.mAngularDamping = std::clamp(state.angular_damping, 0.0f, 1.0f);
       /* Continuous collision detection: fragments that get squeezed out of a pile can move very
@@ -1228,51 +1479,75 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
      * world: otherwise the contact solver pushes them apart with a huge impulse on the first frame
      * (a pile or a scene model that "explodes" without anything touching it). The narrow phase
      * finds the pairs precisely, using the actual penetration depth, which matters for geometry
-     * that was authored with overlapping pieces. */
+     * that was authored with overlapping pieces.
+     *
+     * The pair list is computed once per world *structure* and stored on the handle, then re-applied
+     * on every rebuild. Recomputing it on a rebuild would use the *current* pose: the fragments of a
+     * settled pile are pressed together, so their penetration is above the tolerance and the pieces
+     * that touch would lose their contact for good - the pile would look glued. */
     if (glue_filter && settings.ignore_initial_overlap) {
-      std::unordered_map<uint32, int> index_of_body;
-      for (const int i : bodies.index_range()) {
-        if (!body_ids[i].IsInvalid()) {
-          index_of_body.emplace(body_ids[i].GetIndexAndSequenceNumber(), i);
+      const bool recompute = handle == nullptr || !handle->has_initial_overlap ||
+                             handle->initial_overlap_signature != signature;
+      std::vector<uint64_t> computed_pairs;
+      if (recompute) {
+        std::unordered_map<uint32, int> index_of_body;
+        for (const int i : bodies.index_range()) {
+          if (!body_ids[i].IsInvalid()) {
+            index_of_body.emplace(body_ids[i].GetIndexAndSequenceNumber(), i);
+          }
+        }
+        CollideShapeSettings collide_settings;
+        /* Only report actual overlap, not the shapes being merely close. */
+        collide_settings.mMaxSeparationDistance = 0.0f;
+        constexpr float min_penetration = 0.002f;
+        for (const int i : bodies.index_range()) {
+          if (body_ids[i].IsInvalid() || i >= int(ctx->shapes.size()) || !ctx->shapes[i].shape) {
+            continue;
+          }
+          AllHitCollisionCollector<CollideShapeCollector> collector;
+          physics_system.GetNarrowPhaseQuery().CollideShape(
+              ctx->shapes[i].shape,
+              Vec3(1.0f, 1.0f, 1.0f),
+              body_interface.GetCenterOfMassTransform(body_ids[i]),
+              collide_settings,
+              RVec3::sZero(),
+              collector);
+          for (const CollideShapeResult &hit : collector.mHits) {
+            if (hit.mPenetrationDepth < min_penetration) {
+              continue;
+            }
+            const auto other_it = index_of_body.find(hit.mBodyID2.GetIndexAndSequenceNumber());
+            if (other_it == index_of_body.end()) {
+              continue;
+            }
+            const int other = other_it->second;
+            if (other == i) {
+              continue;
+            }
+            const int lo = std::min(i, other);
+            const int hi = std::max(i, other);
+            computed_pairs.push_back((uint64_t(uint32(lo)) << 32) | uint64_t(uint32(hi)));
+          }
+        }
+        std::sort(computed_pairs.begin(), computed_pairs.end());
+        computed_pairs.erase(std::unique(computed_pairs.begin(), computed_pairs.end()),
+                             computed_pairs.end());
+        if (handle != nullptr) {
+          handle->initial_overlap_pairs = computed_pairs;
+          handle->initial_overlap_signature = signature;
+          handle->has_initial_overlap = true;
         }
       }
-      CollideShapeSettings collide_settings;
-      /* Only report actual overlap, not the shapes being merely close. */
-      collide_settings.mMaxSeparationDistance = 0.0f;
-      constexpr float min_penetration = 0.002f;
-      int ignored_pairs = 0;
-      for (const int i : bodies.index_range()) {
-        if (body_ids[i].IsInvalid() || i >= int(ctx->shapes.size()) || !ctx->shapes[i].shape) {
-          continue;
-        }
-        AllHitCollisionCollector<CollideShapeCollector> collector;
-        physics_system.GetNarrowPhaseQuery().CollideShape(
-            ctx->shapes[i].shape,
-            Vec3(1.0f, 1.0f, 1.0f),
-            body_interface.GetCenterOfMassTransform(body_ids[i]),
-            collide_settings,
-            RVec3::sZero(),
-            collector);
-        for (const CollideShapeResult &hit : collector.mHits) {
-          if (hit.mPenetrationDepth < min_penetration) {
-            continue;
-          }
-          const auto other_it = index_of_body.find(hit.mBodyID2.GetIndexAndSequenceNumber());
-          if (other_it == index_of_body.end()) {
-            continue;
-          }
-          const int other = other_it->second;
-          if (other == i) {
-            continue;
-          }
-          glue_filter->DisableCollision(uint32(std::min(i, other)), uint32(std::max(i, other)));
-          ignored_pairs++;
-        }
+      const std::vector<uint64_t> &pairs = recompute ? computed_pairs
+                                                     : handle->initial_overlap_pairs;
+      for (const uint64_t pair : pairs) {
+        glue_filter->DisableCollision(uint32(pair >> 32), uint32(pair & 0xffffffffull));
       }
       if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
-        printf("RBD_DEBUG initial_overlap ignored_pairs=%d bodies=%d\n",
-               ignored_pairs,
-               int(bodies.size()));
+        printf("RBD_DEBUG initial_overlap pairs=%zu bodies=%d%s\n",
+               pairs.size(),
+               int(bodies.size()),
+               recompute ? "" : " (stored)");
         fflush(stdout);
       }
     }
@@ -1287,7 +1562,7 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
                                                             Vec3 &com_b) -> Ref<Constraint> {
     /* Build the Jolt constraint described by `def`. Used both when the world is built and when a
      * * constraint is replaced at runtime (soft fallback, hardening). */
-    if (def.type >= 2 && def.type <= 5) {
+    if (def.type >= 2 && def.type <= 6) {
       /* Angular joints (ragdolls): a point constraint with angular limits, expressed in the two
        * joint frames. The frames are stored in body local space, so they only need the center of
        * mass subtracted from the positions (rotations are unaffected by a pure translation). */
@@ -1345,6 +1620,26 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
         settings.mTwistAxis1 = axis(rot_a, float3(0.0f, 1.0f, 0.0f));
         settings.mTwistAxis2 = axis(rot_b, float3(0.0f, 1.0f, 0.0f));
         settings.mHalfConeAngle = std::max(def.swing_limit, 0.0f);
+        return settings.Create(*body_a, *body_b);
+      }
+      if (def.type == 6) {
+        /* Prismatic joint: the joint frame's X axis is the slider axis, its Y axis is the
+         * reference direction. A suspension uses the (soft) limits as hard bump stops and the
+         * position motor as the spring; see the runtime motor update below. */
+        SliderConstraintSettings settings;
+        settings.mSpace = EConstraintSpace::LocalToBodyCOM;
+        settings.mPoint1 = point_a;
+        settings.mPoint2 = point_b;
+        settings.mSliderAxis1 = axis(rot_a, float3(1.0f, 0.0f, 0.0f));
+        settings.mSliderAxis2 = axis(rot_b, float3(1.0f, 0.0f, 0.0f));
+        settings.mNormalAxis1 = axis(rot_a, float3(0.0f, 1.0f, 0.0f));
+        settings.mNormalAxis2 = axis(rot_b, float3(0.0f, 1.0f, 0.0f));
+        /* 0/0 means "no end stops": a slider that is not used as a suspension should not be
+         * limited to a zero range. */
+        if (def.slider_min != 0.0f || def.slider_max != 0.0f) {
+          settings.mLimitsMin = std::min(def.slider_min, 0.0f);
+          settings.mLimitsMax = std::max(def.slider_max, 0.0f);
+        }
         return settings.Create(*body_a, *body_b);
       }
       DistanceConstraintSettings settings;
@@ -1537,14 +1832,26 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
      * * which is the warm start) is kept. Only the enabled state of the constraints can differ
      * * between frames, because the caller writes a broken glue constraint back into the     *
      * attributes. */
-    for (const int def_index : constraints.index_range()) {
-      if (def_index >= int(active_constraints.size())) {
-        break;
+    /* Iterate the *active* constraints and use their stored definition index: constraints whose
+     * bodies were not found are skipped when the world is built, so the vector index is not
+     * necessarily the definition index. */
+    for (ActiveConstraint &active : active_constraints) {
+      const int def_index = active.def_index;
+      if (def_index < 0 || def_index >= int(constraints.size())) {
+        continue;
       }
-      active_constraints[def_index].constraint->SetEnabled(constraints[def_index].enabled);
-      active_constraints[def_index].impulse_accumulator = 0.0f;
+      active.constraint->SetEnabled(constraints[def_index].enabled);
+      active.impulse_accumulator = 0.0f;
     }
   }
+  /* Motor targets are runtime data: apply them to the existing constraints every frame without
+   * touching the world signature (rebuilding would drop the warm start and the welded rest poses).
+   */
+  apply_runtime_constraint_settings(constraints.data(),
+                                    int(constraints.size()),
+                                    active_constraints,
+                                    body_interface,
+                                    physics_system.GetBodyLockInterfaceNoLock());
   if (handle != nullptr && settings.warm_start && !reuse) {
     handle->context = std::move(owned_context);
   }
@@ -1615,7 +1922,8 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
             const auto rotation = hinge->GetTotalLambdaRotation();
             lambda_length = hinge->GetTotalLambdaPosition().Length() +
                             std::abs(rotation[0]) + std::abs(rotation[1]) +
-                            std::abs(hinge->GetTotalLambdaRotationLimits());
+                            std::abs(hinge->GetTotalLambdaRotationLimits()) +
+                            std::abs(hinge->GetTotalLambdaMotor());
             break;
           }
           case 4: {
@@ -1628,6 +1936,15 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
             const auto *distance =
                 static_cast<const DistanceConstraint *>(active.constraint.GetPtr());
             lambda_length = std::abs(distance->GetTotalLambdaPosition());
+            break;
+          }
+          case 6: {
+            const auto *slider = static_cast<const SliderConstraint *>(active.constraint.GetPtr());
+            const auto rotation = slider->GetTotalLambdaRotation();
+            lambda_length = slider->GetTotalLambdaPosition().Length() +
+                            std::abs(rotation[0]) + std::abs(rotation[1]) +
+                            std::abs(slider->GetTotalLambdaPositionLimits()) +
+                            std::abs(slider->GetTotalLambdaMotor());
             break;
           }
           default:
@@ -1995,6 +2312,13 @@ void simulate_bodies(MutableSpan<BodyState> bodies,
     if (active.rest_pose_changed) {
       feedback.anchor_a = active.rest_anchor_a;
       feedback.anchor_b = active.rest_anchor_b;
+    }
+    if (active.def_index >= 0 && active.def_index < int(constraints.size())) {
+      read_joint_state(constraints[active.def_index],
+                       active,
+                       body_lock_interface,
+                       substep_delta_time,
+                       feedback);
     }
   }
   /* Remember what was written back, so the next frame can tell "the caller passed our own state

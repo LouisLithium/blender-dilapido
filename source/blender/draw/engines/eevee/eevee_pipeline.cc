@@ -69,6 +69,7 @@ void BackgroundPipeline::sync(GPUMaterial *gpumat,
   world_ps_.bind_resources(inst_.sampling);
   world_ps_.bind_resources(inst_.sphere_probes);
   world_ps_.bind_resources(inst_.volume_probes);
+  world_ps_.bind_resources(inst_.materials);
   world_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
   /* To allow opaque pass rendering over it. */
   world_ps_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
@@ -128,6 +129,7 @@ void WorldPipeline::sync(GPUMaterial *gpumat)
   pass.bind_resources(inst_.sampling);
   pass.bind_resources(inst_.sphere_probes);
   pass.bind_resources(inst_.volume_probes);
+  pass.bind_resources(inst_.materials);
   pass.draw_procedural(GPU_PRIM_TRIS, 1, 3);
 
   /* Split the rendering of the world in two passes. */
@@ -161,6 +163,7 @@ void WorldVolumePipeline::sync(GPUMaterial *gpumat)
   world_ps_.bind_resources(inst_.uniform_data);
   world_ps_.bind_resources(inst_.volume.properties);
   world_ps_.bind_resources(inst_.sampling);
+  world_ps_.bind_resources(inst_.materials);
 
   world_ps_.material_set(*inst_.manager, gpumat, false, inst_.anisotropic_filtering);
   /* Bind correct dummy texture for attributes defaults. */
@@ -212,6 +215,7 @@ void ShadowPipeline::sync()
     pass.bind_ssbo(SHADOW_PAGE_INFO_SLOT, &inst_.shadows.pages_infos_data_);
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.sampling);
+    pass.bind_resources(inst_.materials);
     surface_double_sided_ps_ = &pass.sub("Shadow.Surface.Double-Sided");
     surface_single_sided_ps_ = &pass.sub("Shadow.Surface.Single-Sided");
     surface_single_sided_ps_->state_set(state | DRW_STATE_CULL_BACK);
@@ -256,6 +260,7 @@ void Prepass::init(DRWState extra_state,
   pass_.bind_resources(inst_.uniform_data);
   pass_.bind_resources(inst_.velocity);
   pass_.bind_resources(inst_.sampling);
+  pass_.bind_resources(inst_.materials);
   if (pass_setup_cb) {
     pass_setup_cb(pass_);
   }
@@ -427,6 +432,7 @@ void ForwardPipeline::sync()
       opaque_ps_.bind_resources(inst_.volume_probes);
       opaque_ps_.bind_resources(inst_.sphere_probes);
       opaque_ps_.bind_resources(inst_.planar_probes);
+      opaque_ps_.bind_resources(inst_.materials);
     }
 
     const DRWState state = DRW_STATE_WRITE_COLOR | DRW_STATE_CLIP_CONTROL_UNIT_RANGE |
@@ -471,6 +477,7 @@ void ForwardPipeline::sync()
     sub.bind_resources(inst_.volume_probes);
     sub.bind_resources(inst_.sphere_probes);
     sub.bind_resources(inst_.planar_probes);
+    sub.bind_resources(inst_.materials);
   }
   {
     gpu::Shader *sh = inst_.shaders.static_shader_get(TRANSPARENCY_RESOLVE);
@@ -733,6 +740,7 @@ void DeferredLayerBase::gbuffer_pass_sync(Instance &inst)
   gbuffer_ps_.bind_resources(inst.sampling);
   gbuffer_ps_.bind_resources(inst.hiz_buffer.front);
   gbuffer_ps_.bind_resources(inst.cryptomatte);
+  gbuffer_ps_.bind_resources(inst.materials);
 
   DRWState state = DRW_STATE_WRITE_COLOR | DRW_STATE_DEPTH_EQUAL | DRW_STATE_WRITE_STENCIL |
                    DRW_STATE_CLIP_CONTROL_UNIT_RANGE | DRW_STATE_STENCIL_ALWAYS;
@@ -1310,6 +1318,7 @@ void VolumeLayer::sync()
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.volume.occupancy);
     pass.bind_resources(inst_.sampling);
+    pass.bind_resources(inst_.materials);
     occupancy_ps_ = &pass;
   }
   {
@@ -1322,6 +1331,7 @@ void VolumeLayer::sync()
     pass.bind_resources(inst_.uniform_data);
     pass.bind_resources(inst_.volume.properties);
     pass.bind_resources(inst_.sampling);
+    pass.bind_resources(inst_.materials);
     material_ps_ = &pass;
   }
 
@@ -1340,6 +1350,7 @@ void VolumeLayer::sync()
       pass.bind_ubo(RAYTRACE_BUF_SLOT, &inst_.uniform_data.raytrace);
       pass.bind_resources(inst_.volume.grid_properties);
       pass.bind_resources(inst_.sampling);
+      pass.bind_resources(inst_.materials);
       grid_material_ps_ = &pass;
     }
   }
@@ -1598,6 +1609,7 @@ void DeferredProbePipeline::end_sync()
     pass.bind_resources(inst_.sampling);
     pass.bind_resources(inst_.hiz_buffer.front);
     pass.bind_resources(inst_.volume_probes);
+    pass.bind_resources(inst_.materials);
     pass.bind_texture(VOLUME_GRID_SCATTERING_TEX_SLOT, &inst_.volume.grid_result.scattering_tx_);
     pass.bind_texture(VOLUME_GRID_TRANSMITTANCE_TEX_SLOT, &inst_.volume.grid_result.extinction_tx_);
     pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
@@ -1700,6 +1712,7 @@ void PlanarProbePipeline::end_sync()
     pass.bind_resources(inst_.hiz_buffer.front);
     pass.bind_resources(inst_.sphere_probes);
     pass.bind_resources(inst_.volume_probes);
+    pass.bind_resources(inst_.materials);
     pass.bind_texture(VOLUME_GRID_SCATTERING_TEX_SLOT, &inst_.volume.grid_result.scattering_tx_);
     pass.bind_texture(VOLUME_GRID_TRANSMITTANCE_TEX_SLOT, &inst_.volume.grid_result.extinction_tx_);
     pass.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);

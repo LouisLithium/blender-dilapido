@@ -32,6 +32,22 @@ enum class SourceMode : int {
   Solid = 2,
 };
 
+/**
+ * Stretches the rasterized grids along the velocity field, so a fast emitter covers the distance it
+ * travelled during the shutter instead of showing up as separate puffs. This is a post-process of
+ * the source grids (the solver sees one longer source), not a render effect.
+ */
+struct SourceMotionBlur {
+  bool enabled = false;
+  /** How many copies of a voxel are written along the streak. */
+  int samples = 4;
+  /**
+   * Shutter time in seconds (`Scale / FPS`). The streak of a voxel is `|v| * shutter_time` meters
+   * long, so 1/24 with scale 1 covers exactly one frame of motion.
+   */
+  float shutter_time = 1.0f / 24.0f;
+};
+
 struct SourceSettings {
   float voxel_size = 0.05f;
   /** Kernel radius around a point, and the band thickness of a surface. */
@@ -41,6 +57,20 @@ struct SourceSettings {
   float band_width = 0.05f;
   /** Multiplier for all field values, i.e. the strength of the emitter. */
   float scale = 1.0f;
+  SourceMotionBlur motion_blur;
+};
+
+/**
+ * What the rasterization did, so the node can report motion blur problems (a dashed streak or a
+ * clamped sample count) instead of silently producing them.
+ */
+struct SourceReport {
+  /** Samples actually used; lower than requested when the voxel count forced a clamp. */
+  int motion_blur_samples = 0;
+  /** Longest streak in meters, before clamping it to `Samples`. */
+  float motion_blur_streak = 0.0f;
+  /** True when the number of voxels forced fewer samples than requested. */
+  bool motion_blur_clamped = false;
 };
 
 /** One evaluated point of the emitter. */
@@ -72,7 +102,8 @@ Volume *rasterize_source(Span<const SourceSample> samples,
                          Span<const int3> corner_tris,
                          Span<const int> corner_verts,
                          const SourceValues &mean_values,
-                         const SourceSettings &settings);
+                         const SourceSettings &settings,
+                         SourceReport *r_report = nullptr);
 
 }  // namespace geometry::ignis
 }  // namespace blender

@@ -9,6 +9,9 @@
 #include "BLI_time.h"
 #include "DNA_material_types.h"
 
+#include <cstdlib>
+
+#include "BKE_image.hh"
 #include "BKE_lib_id.hh"
 #include "BKE_material.hh"
 #include "BKE_node.hh"
@@ -97,6 +100,17 @@ MaterialModule::MaterialModule(Instance &inst) : inst_(inst)
 
     bke::node_set_active(*ntree, *output);
   }
+
+  for (auto &buf : texture_lod_bufs_) {
+    buf = std::make_unique<TextureLodBuf>("TextureLod");
+    buf->clear_to_zero();
+  }
+  texture_lod_feedback_.resize(texture_lod_bufs_[0]->size());
+  texture_lod_feedback_.fill(0);
+  texture_tile_buf_.clear_to_zero();
+  texture_tile_feedback_.resize(texture_tile_buf_.size());
+  texture_tile_feedback_.fill(0);
+  texture_page_info_buf_.clear_to_zero();
 }
 
 MaterialModule::~MaterialModule()
@@ -131,9 +145,100 @@ void MaterialModule::begin_sync()
   gpu_pass_last_update_ = gpu_pass_next_update_;
   gpu_pass_next_update_ = next_update;
 
+  /* Drop least-recently-used streamed textures if the VRAM budget is exceeded. */
+  // BKE_image_texture_streaming_evict();
+
+  /* Read the feedback buffer written two frames ago. The delay gives the GPU
+   * time to finish the previous draws without stalling the current frame. */
+  const int read_index = (texture_lod_write_index_ + 2) % 3;
+  TextureLodBuf &read_buf = *texture_lod_bufs_[read_index];
+  read_buf.async_flush_to_host();
+  read_buf.read();
+  texture_lod_feedback_.resize(read_buf.size());
+  for (int64_t i : IndexRange(read_buf.size())) {
+    texture_lod_feedback_[i] = read_buf[i];
+  }
+  texture_lod_write_index_ = (texture_lod_write_index_ + 1) % 3;
+  texture_lod_bufs_[texture_lod_write_index_]->clear_to_zero();
+
+  texture_tile_buf_.async_flush_to_host();
+  texture_tile_buf_.read();
+  texture_tile_feedback_.resize(texture_tile_buf_.size());
+  for (int64_t i : IndexRange(texture_tile_buf_.size())) {
+    texture_tile_feedback_[i] = texture_tile_buf_[i];
+  }
+  texture_tile_buf_.clear_to_zero();
+
+  texture_page_info_buf_.clear_to_zero();
+
   texture_loading_queue_.clear();
+  feedback_images_.clear();
   material_map_.clear();
   shader_map_.clear();
+}
+
+uint32_t MaterialModule::texture_feedback_get(blender::Image &image)
+{
+  /* The final offline pass must not refine LODs while samples are running.
+   * Use the density snapshot taken after the pre-pass. */
+  if (BKE_image_texture_streaming_final_pass()) {
+    const uint32_t density = image.runtime->gpu_stream_density_final;
+    return (density == 0) ? uint32_t(-1) : density;
+  }
+
+  const uint32_t index = image.runtime->gpu_info_index;
+  if (index == uint32_t(-1) || index >= uint64_t(texture_lod_feedback_.size())) {
+    return uint32_t(-1);
+  }
+  feedback_images_.add_overwrite(index, &image);
+  const int64_t tile_index = int64_t(index) * 32;
+  if (tile_index + 31 < texture_tile_feedback_.size()) {
+    for (int w = 0; w < 32; w++) {
+      const uint32_t value = texture_tile_feedback_[tile_index + w];
+      if (value != 0) {
+        image.runtime->gpu_stream_tiles[w] = value;
+      }
+    }
+  }
+
+  const int64_t info_base = int64_t(index) * 4;
+  if (info_base + 3 < texture_page_info_buf_.size() && image.runtime->gpu_vt_enabled != 0) {
+    texture_page_info_buf_[info_base + 0] = image.runtime->gpu_vt_grid_x |
+                                           (image.runtime->gpu_vt_grid_y << 16);
+    texture_page_info_buf_[info_base + 1] = image.runtime->gpu_vt_mip;
+    texture_page_info_buf_[info_base + 2] = image.runtime->gpu_vt_enabled;
+    texture_page_info_buf_[info_base + 3] = 0;
+  }
+  const uint32_t feedback = texture_lod_feedback_[index];
+  if (feedback == 0) {
+    /* Not sampled this frame. Keep the last known density so repeated renders
+     * and viewport redraws can keep the refined texture. */
+    return (image.runtime->gpu_stream_density == 0) ? uint32_t(-1) :
+                                                     image.runtime->gpu_stream_density;
+  }
+  image.runtime->gpu_stream_density = feedback;
+  return feedback;
+}
+
+void MaterialModule::store_feedback_to_images()
+{
+  TextureLodBuf &buf = *texture_lod_bufs_[texture_lod_write_index_];
+  buf.async_flush_to_host();
+  buf.read();
+  texture_tile_buf_.async_flush_to_host();
+  texture_tile_buf_.read();
+  for (auto item : feedback_images_.items()) {
+    const uint32_t feedback = buf[item.key];
+    if (feedback > 0) {
+      item.value->runtime->gpu_stream_density = feedback;
+    }
+    const int64_t tile_index = int64_t(item.key) * 32;
+    if (tile_index + 31 < texture_tile_buf_.size()) {
+      for (int w = 0; w < 32; w++) {
+        item.value->runtime->gpu_stream_tiles[w] = texture_tile_buf_[tile_index + w];
+      }
+    }
+  }
 }
 
 void MaterialModule::queue_texture_loading(GPUMaterial *material)
@@ -143,13 +248,15 @@ void MaterialModule::queue_texture_loading(GPUMaterial *material)
     if (tex->ima) {
       const bool use_tile_mapping = tex->tiled_mapping_name[0];
       ImageUser *iuser = tex->iuser_available ? &tex->iuser : nullptr;
+      const uint32_t density_q = texture_feedback_get(*tex->ima);
       ImageGPUTextures gputex = BKE_image_get_gpu_material_texture_try(
-          tex->ima, iuser, use_tile_mapping);
+          tex->ima, iuser, use_tile_mapping, density_q);
       if (*gputex.texture == nullptr) {
         texture_loading_queue_.append(tex);
       }
     }
   }
+  texture_page_info_buf_.push_update();
 }
 
 void MaterialModule::end_sync()
@@ -165,18 +272,24 @@ void MaterialModule::end_sync()
 
   GPU_debug_group_begin("Texture Loading");
 
-  /* Load files from disk in a multithreaded manner. Allow better parallelism. */
-  threading::parallel_for(texture_loading_queue_.index_range(), 1, [&](const IndexRange range) {
-    for (auto i : range) {
-      GPUMaterialTexture *tex = texture_loading_queue_[i];
-      ImageUser *iuser = tex->iuser_available ? &tex->iuser : nullptr;
-      BKE_image_get_tile(tex->ima, 0);
-      threading::isolate_task([&]() {
-        ImBuf *imbuf = BKE_image_acquire_ibuf(tex->ima, iuser, nullptr);
-        BKE_image_release_ibuf(tex->ima, imbuf, nullptr);
-      });
-    }
-  });
+  BKE_image_texture_streaming_staging_begin_frame();
+
+  /* The .tx test path reads only the requested mip; preloading the full ImBuf
+   * would defeat the RAM savings. */
+  if (!BKE_image_texture_streaming_enabled()) {
+    /* Load files from disk in a multithreaded manner. Allow better parallelism. */
+    threading::parallel_for(texture_loading_queue_.index_range(), 1, [&](const IndexRange range) {
+      for (auto i : range) {
+        GPUMaterialTexture *tex = texture_loading_queue_[i];
+        ImageUser *iuser = tex->iuser_available ? &tex->iuser : nullptr;
+        BKE_image_get_tile(tex->ima, 0);
+        threading::isolate_task([&]() {
+          ImBuf *imbuf = BKE_image_acquire_ibuf(tex->ima, iuser, nullptr);
+          BKE_image_release_ibuf(tex->ima, imbuf, nullptr);
+        });
+      }
+    });
+  }
 
   /* Tag time is not thread-safe. */
   for (GPUMaterialTexture *tex : texture_loading_queue_) {
@@ -189,14 +302,38 @@ void MaterialModule::end_sync()
 
   /* Upload to the GPU (create gpu::Texture). This part still requires a valid GPU context and
    * is not easily parallelized. */
+  const bool viewport_upload = inst_.is_viewport();
+  if (viewport_upload && !texture_loading_queue_.is_empty()) {
+    BKE_image_texture_streaming_viewport_mark_work();
+  }
   for (GPUMaterialTexture *tex : texture_loading_queue_) {
     BLI_assert(tex->ima);
     GPU_debug_group_begin(tex->ima->id.name);
 
     const bool use_tile_mapping = tex->tiled_mapping_name[0];
     ImageUser *iuser = tex->iuser_available ? &tex->iuser : nullptr;
+    const uint32_t density_q = texture_feedback_get(*tex->ima);
+    if (viewport_upload && !BKE_image_texture_streaming_final_pass()) {
+      const bool reserved = tex->ima->runtime->gpu_stream_upload_reserved != 0;
+      /* Progressive viewport streaming: only a few texture uploads per frame.
+       * Unprocessed images stay missing and are queued again next frame. */
+      if (!reserved && !BKE_image_texture_streaming_viewport_take_upload_slot()) {
+        BKE_image_texture_streaming_viewport_mark_work();
+        GPU_debug_group_end();
+        continue;
+      }
+      /* Interactive frames never stall on a decode that is still in flight. */
+      if (!BKE_image_texture_streaming_mip_ready(tex->ima, iuser, density_q)) {
+        BKE_image_texture_streaming_viewport_mark_work();
+        GPU_debug_group_end();
+        continue;
+      }
+      if (reserved) {
+        tex->ima->runtime->gpu_stream_upload_reserved = 0;
+      }
+    }
     ImageGPUTextures gputex = BKE_image_get_gpu_material_texture(
-        tex->ima, iuser, use_tile_mapping);
+        tex->ima, iuser, use_tile_mapping, density_q);
 
     /* Acquire the textures since they were not existing inside `PassBase::material_set()`. */
     inst_.manager->acquire_texture(*gputex.texture);
@@ -206,6 +343,7 @@ void MaterialModule::end_sync()
 
     GPU_debug_group_end();
   }
+  BKE_image_texture_streaming_staging_finish_uploads();
   GPU_debug_group_end();
   texture_loading_queue_.clear();
 }

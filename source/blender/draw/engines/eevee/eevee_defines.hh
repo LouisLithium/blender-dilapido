@@ -307,6 +307,17 @@
 #define VELOCITY_GEO_NEXT_BUF_SLOT 3
 #define VELOCITY_INDIRECTION_BUF_SLOT 4
 
+/* Texture streaming feedback (uint per image info index). */
+#define MATERIAL_TEXTURE_LOD_SLOT 12
+/* Texture streaming visible tile bitmask (2 uints per image, 8x8 grid). */
+#define MATERIAL_TEXTURE_TILE_SLOT 13
+/* Page-table per-image metadata (4 uints per image). */
+#define MATERIAL_TEXTURE_PAGE_INFO_SLOT 14
+/* VT atlas and page table textures. */
+#define MATERIAL_TEXTURE_ATLAS_SLOT 20
+#define MATERIAL_TEXTURE_PAGE_TABLE_SLOT 21
+#define MATERIAL_TEXTURE_TAIL_SLOT 22
+
 #define CLOSURE_WEIGHT_CUTOFF 1e-5f
 /* Treat closure as singular if the roughness is below this threshold. */
 #define BSDF_ROUGHNESS_THRESHOLD 2e-2f

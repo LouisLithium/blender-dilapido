@@ -16,11 +16,15 @@
 #include "BLI_map.hh"
 #include "BLI_vector.hh"
 
+#include <array>
+#include <memory>
+
 #include "GPU_material.hh"
 
 #include "draw_pass.hh"
 
 #include "eevee_material_shared.hh"
+#include "eevee_defines.hh"
 #include "eevee_shader.hh"
 #include "eevee_sync.hh"
 
@@ -343,6 +347,13 @@ struct MaterialArray {
   Vector<GPUMaterial *> gpu_materials;
 };
 
+/* Texture streaming feedback: one uint per image info index. */
+using TextureLodBuf = draw::StorageArrayBuffer<uint, 4096>;
+/* Visible tile bitmask: 32 uints per image (32x32 grid). */
+using TextureTileBuf = draw::StorageArrayBuffer<uint, 131072>;
+/* Per-image page table metadata: 4 uints per image. */
+using TexturePageInfoBuf = draw::StorageArrayBuffer<uint, 256 * 4>;
+
 class MaterialModule {
  public:
   blender::Material *diffuse_mat;
@@ -375,12 +386,26 @@ class MaterialModule {
 
   Vector<GPUMaterialTexture *> texture_loading_queue_;
 
+  /* Texture streaming mip feedback. Written by material shaders, read back with
+   * a two-frame delay so the GPU has time to finish. */
+  std::array<std::unique_ptr<TextureLodBuf>, 3> texture_lod_bufs_;
+  int texture_lod_write_index_ = 0;
+  TextureTileBuf texture_tile_buf_ = {"TextureTiles"};
+  TexturePageInfoBuf texture_page_info_buf_ = {"TexturePageInfo"};
+  Vector<uint32_t> texture_lod_feedback_;
+  Vector<uint32_t> texture_tile_feedback_;
+  Map<uint32_t, blender::Image *> feedback_images_;
+
  public:
   MaterialModule(Instance &inst);
   ~MaterialModule();
 
   void begin_sync();
   void end_sync();
+
+  /* Read the feedback buffer after a render pass and persist the requested
+   * density on each image. Used for the offline two-pass mode. */
+  void store_feedback_to_images();
 
   /**
    * Returned Material references are valid until the next call to this function or material_get().
@@ -405,6 +430,19 @@ class MaterialModule {
     return default_materials_load(true);
   }
 
+  template<typename PassType> void bind_resources(PassType &pass)
+  {
+    pass.bind_ssbo(MATERIAL_TEXTURE_LOD_SLOT, &(*texture_lod_bufs_[texture_lod_write_index_]));
+    pass.bind_ssbo(MATERIAL_TEXTURE_TILE_SLOT, &texture_tile_buf_);
+    pass.bind_ssbo(MATERIAL_TEXTURE_PAGE_INFO_SLOT, &texture_page_info_buf_);
+    pass.bind_texture(MATERIAL_TEXTURE_ATLAS_SLOT,
+                      BKE_image_texture_streaming_atlas_texture());
+    pass.bind_texture(MATERIAL_TEXTURE_PAGE_TABLE_SLOT,
+                      BKE_image_texture_streaming_page_table_texture());
+    pass.bind_texture(MATERIAL_TEXTURE_TAIL_SLOT,
+                      BKE_image_texture_streaming_tail_atlas_texture());
+  }
+
  private:
   Material &material_sync(const ObjectHandle &ob_handle,
                           blender::Material *blender_mat,
@@ -421,6 +459,8 @@ class MaterialModule {
 
   /* Push unloaded texture used by this material to the texture loading queue. */
   void queue_texture_loading(GPUMaterial *material);
+
+  uint32_t texture_feedback_get(blender::Image &image);
 
   ShaderGroups default_materials_load(bool block_until_ready = false);
 };

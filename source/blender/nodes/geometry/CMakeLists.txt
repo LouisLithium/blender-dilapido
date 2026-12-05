@@ -246,6 +246,7 @@ set(SRC
   nodes/node_geo_points_to_volume.cc
   nodes/node_geo_proximity.cc
   nodes/node_geo_puncliga_sphere_packing.cc
+  nodes/node_geo_puncliga_glue.cc
   nodes/node_geo_ragdoll_bones_merge.cc
   nodes/node_geo_ragdoll_joints.cc
   nodes/node_geo_ragdoll_motors.cc
@@ -255,6 +256,8 @@ set(SRC
   nodes/node_geo_rbd_collider.cc
   nodes/node_geo_rbd_constraint_lines.cc
   nodes/node_geo_rbd_constraint_from_pieces.cc
+  nodes/node_geo_rbd_joint.cc
+  nodes/node_geo_rbd_vehicle_controller.cc
   nodes/node_geo_realize_instances.cc
   nodes/node_geo_regex_remove_named_attribute.cc
   nodes/node_geo_remesh.cc

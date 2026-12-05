@@ -601,7 +601,22 @@ gpu::Texture *IMB_create_gpu_texture(const char *name,
                                      ImBuf *ibuf,
                                      bool use_high_bitdepth,
                                      bool use_premult,
-                                     const bool limit_size);
+                                     const bool limit_size,
+                                     GPUPixelBuffer *staging_buffer = nullptr,
+                                     bool *r_used_staging = nullptr);
+/* Load a single mip level from a tiled .tx file. Returns nullptr if the file
+ * cannot be opened or the mip does not exist. If r_colorspace is provided it
+ * receives the tx source colorspace token (e.g. scene_linear_srgb). */
+ImBuf *IMB_load_tx_mip(const char *filepath,
+                       int mip,
+                       ImBufFlags flags,
+                       char *r_colorspace = nullptr,
+                       size_t r_colorspace_maxncpy = 0);
+
+/* Load one 64x64 (or spec.tile_width/height) tile from a tiled .tx file.
+ * Tile coordinates are tile indices, not pixel coordinates. */
+ImBuf *IMB_load_tx_tile(
+    const char *filepath, int mip, int tile_x, int tile_y, ImBufFlags flags);
 
 gpu::TextureFormat IMB_gpu_get_texture_format(const ImBuf *ibuf,
                                               bool high_bitdepth,

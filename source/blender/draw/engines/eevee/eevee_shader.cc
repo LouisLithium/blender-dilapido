@@ -24,6 +24,8 @@
 
 #include "BLI_assert.h"
 #include "BLI_math_bits.h"
+#include <cstdlib>
+
 #include <fmt/format.h>
 
 namespace blender::eevee {
@@ -958,6 +960,31 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
 
   GPUCodegenOutput &codegen = *codegen_;
   ShaderCreateInfo &info = *reinterpret_cast<ShaderCreateInfo *>(codegen.create_info);
+
+  /* Texture streaming feedback. Kept on all EEVEE material pipelines so that
+   * image nodes can record their requested mip level. */
+  info.storage_buf(MATERIAL_TEXTURE_LOD_SLOT,
+                   Qualifier::read_write,
+                   "uint",
+                   "out_texture_lod[]");
+  info.storage_buf(MATERIAL_TEXTURE_TILE_SLOT,
+                   Qualifier::read_write,
+                   "uint",
+                   "out_texture_tiles[]");
+  info.storage_buf(MATERIAL_TEXTURE_PAGE_INFO_SLOT,
+                   Qualifier::read,
+                   "uint",
+                   "vt_image_infos[]");
+  info.sampler(MATERIAL_TEXTURE_ATLAS_SLOT, ImageType::Float2D, "vt_atlas_tx");
+  info.sampler(MATERIAL_TEXTURE_PAGE_TABLE_SLOT, ImageType::Uint2D, "vt_page_table_tx");
+  info.sampler(MATERIAL_TEXTURE_TAIL_SLOT, ImageType::Float2D, "vt_tail_atlas_tx");
+  info.define("USE_TEXTURE_STREAMING");
+  /* Tile-VT sampling is experimental and disabled in production. It can be
+   * re-enabled for the dedicated VT tests. */
+  const char *page_table = std::getenv("BLENDER_TEX_STREAM_PAGE_TABLE");
+  if (page_table != nullptr && std::atoi(page_table) != 0) {
+    info.define("USE_TEXTURE_VT");
+  }
 
   /* WORKAROUND: Add new ob attr buffer. */
   if (GPU_material_uniform_attributes(gpumat) != nullptr) {

@@ -8,9 +8,12 @@
  * An instance contains all structures needed to do a complete render.
  */
 
+#include <cstdlib>
+
 #include "CLG_log.h"
 
 #include "BKE_global.hh"
+#include "BKE_image.hh"
 #include "BKE_object.hh"
 #include "BKE_scene.hh"
 
@@ -28,6 +31,7 @@
 #include "ED_view3d.hh"
 #include "GPU_context.hh"
 #include "GPU_pass.hh"
+#include "GPU_state.hh"
 #include "IMB_imbuf_types.hh"
 
 #include "RE_pipeline.h"
@@ -333,6 +337,51 @@ void Instance::update_eval_members()
   view_layer = DEG_get_evaluated_view_layer(depsgraph);
   camera_eval_object = (camera_orig_object) ? DEG_get_evaluated(depsgraph, camera_orig_object) :
                                               nullptr;
+
+  const bool viewport = is_viewport();
+  Scene *scene_orig = (scene != nullptr) ? DEG_get_original(scene) : nullptr;
+
+  /* Streaming is a runtime setting; both the viewport and final renders follow
+   * the scene checkbox without restarting Blender. */
+  bool streaming_enabled = (scene_orig != nullptr) && scene_orig->eevee.use_texture_streaming;
+  const char *env_dynamic = std::getenv("BLENDER_TEX_STREAM_DYNAMIC");
+  if (env_dynamic != nullptr) {
+    streaming_enabled = std::atoi(env_dynamic) != 0;
+  }
+  BKE_image_texture_streaming_set_enabled(streaming_enabled);
+  if (scene_orig != nullptr) {
+    BKE_image_texture_streaming_set_budget_mb(scene_orig->eevee.texture_streaming_budget_mb);
+  }
+  BKE_image_texture_streaming_set_viewport(viewport);
+
+  /* Simplify > Texture Resolution. The viewport cap is applied through the
+   * double-buffered mip cache; the render cap through the offline cache. */
+  float texture_resolution = 1.0f;
+  if (scene_orig != nullptr && (scene_orig->r.mode & R_SIMPLIFY)) {
+    /* Read the original scene: the setting must apply immediately even if the
+     * depsgraph has not copied it into the evaluated scene yet. */
+    texture_resolution = viewport ? scene_orig->eevee.texture_resolution :
+                                    scene_orig->eevee.texture_resolution_render;
+  }
+  BKE_image_texture_streaming_set_resolution_scale(texture_resolution);
+  if (scene_orig != nullptr) {
+    int viewport_backs = scene_orig->eevee.texture_streaming_viewport_backs;
+    if (viewport_backs < 1) {
+      viewport_backs = 1;
+    }
+    int viewport_start_lod = scene_orig->eevee.texture_streaming_viewport_lod;
+    if (viewport_start_lod < 1) {
+      viewport_start_lod = 2;
+    }
+    BKE_image_texture_streaming_set_viewport_backs(viewport_backs);
+    BKE_image_texture_streaming_set_viewport_start_lod(viewport_start_lod);
+  }
+
+  if (viewport) {
+    const bool interactive = draw_ctx != nullptr &&
+                             (draw_ctx->is_navigating() || draw_ctx->is_playback());
+    BKE_image_texture_streaming_begin_viewport_frame(interactive);
+  }
 }
 
 /** \} */
@@ -656,6 +705,19 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
 /** \name Interface
  * \{ */
 
+void Instance::render_feedback_only()
+{
+  skip_render_ = skip_render_ || !is_loaded(needed_shaders);
+  if (skip_render_) {
+    return;
+  }
+  DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_feedback_only");
+  /* A single sample is enough to populate the texture density/tile feedback.
+   * Do not call render_read_result: the pre-pass must not touch the final
+   * render result, otherwise it blends into the final image. */
+  this->render_sample();
+}
+
 void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, const char *view_name)
 {
   skip_render_ = skip_render_ || !is_loaded(needed_shaders);
@@ -747,6 +809,12 @@ void Instance::draw_viewport()
     this->film.write_viewport_compositor_passes();
   }
 
+  /* A refined image texture is waiting in the back slot. Draw one more frame so
+   * begin_viewport_frame() can swap it into the front slot. */
+  if (BKE_image_texture_streaming_viewport_swap_pending()) {
+    DRW_viewport_request_redraw();
+  }
+
   /* Do not request redraw during viewport animation to lock the frame-rate to the animation
    * playback rate. This is in order to preserve motion blur aspect and also to avoid TAA reset
    * that can show flickering. */
@@ -806,6 +874,11 @@ void Instance::draw(Manager & /*manager*/)
   STRNCPY(info, info_get());
   DefaultFramebufferList *dfbl = draw_ctx->viewport_framebuffer_list_get();
   GPU_framebuffer_viewport_reset(dfbl->default_fb);
+}
+
+void Instance::store_material_feedback()
+{
+  materials.store_feedback_to_images();
 }
 
 void Instance::store_metadata(RenderResult *render_result)

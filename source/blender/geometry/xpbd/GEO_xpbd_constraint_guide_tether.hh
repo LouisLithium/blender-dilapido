@@ -5,7 +5,7 @@
 #pragma once
 
 #include "GEO_xpbd_constraint_coloring_utils.hh"
-#include "GEO_xpbd_constraint_set_templated.hh"
+#include "GEO_xpbd_constraint_set.hh"
 
 namespace blender::xpbd {
 
@@ -61,90 +61,250 @@ inline GuideTetherResult evaluate_guide_tether(const float3 &p_child,
  *
  * `guide_curve_index` (the standard hair attribute) selects the guide curve of every child curve;
  * curves with the `Guide Tether` attribute off are the guides. Each child point is attached to the
- * guide point at the same normalized curve parameter. The constraint set spans all points (guide
- * and child), so the correction is two way and the colors are built from the two global point
- * indices of every tether.
+ * guide point at the same normalized curve parameter.
+ *
+ * # Solving
+ *
+ * A guide point is usually shared by many children (a wisp), so solving the tethers one by one
+ * makes them fight over the guide: each tether moves the guide again, the last one wins and the
+ * velocity integrates the oscillation, which grows without bound with 12 or more children per
+ * guide. Instead every guide point and all of its tethers are solved together as one block:
+ *
+ *     G = -sum_i wg_i * A_i * (C_i + alpha_i * lambda_i) / (1 + sum_i wg_i * A_i)
+ *     delta_guide = -G
+ *     lambda_i   = -(C_i + alpha_i * lambda_i + G) * A_i
+ *     delta_child_i = w_child_i * lambda_i
+ *
+ * with `A_i = 1 / (w_child_i + alpha_i)` and `wg_i` the inverse mass of the guide when the tether
+ * is two way, or zero for a one way tether (the guide is then a kinematic target and never
+ * receives an impulse). This is the exact Gauss-Seidel block solution of the star, so all tethers
+ * of a guide are satisfied at the same time and the iteration does not oscillate. Groups are
+ * disjoint in both the guide and the child points, so they can be solved in parallel and the
+ * result stays deterministic.
+ *
+ * A one way tether only moves the child, which is cheaper and is enough whenever the collisions
+ * of the children do not have to affect the guides.
  */
-class GuideTetherConstraintSet : public TemplatedConstraintSet<GuideTetherConstraintSet> {
+class GuideTetherConstraintSet : public ConstraintSet {
  private:
-  /** Global point indices: child point, guide point. */
+  /** Child point and guide point (global index in the flat point space) per tether. */
   Span<int2> point_pairs_;
-  /** Rest offset of the child from its guide point. */
   Span<float3> rest_offsets_;
+  /** Rest rotation of each guide (per tether), for the generic per tether path. */
+  Span<math::Quaternion> rest_rotations_;
   Span<float> compliances_;
+  /** Whether the tether may push its guide (two way) or only move the child (one way). */
+  Span<bool> two_way_;
   Span<int> point_geo_;
   Span<int> point_local_;
   Span<float> inv_masses_;
+
+  /** Global point index of the guide of every group. */
+  Span<int> group_guides_;
+  /** CSR of the tether indices of every group (`group_num() + 1` offsets). */
+  Span<int> group_offsets_;
+  Span<int> group_tethers_;
+  /** Rest rotation of the guide of every group (identity when the hair has no rotations). */
+  Span<math::Quaternion> group_rest_rotations_; 
+
   float error_scale_;
   MutableSpan<float3> lambdas_;
 
  public:
-  static constexpr StringRefNull debug_name = "Guide Tether";
-
   GuideTetherConstraintSet(const Vector<int> &affected_geo_indices,
                            const Span<int2> point_pairs,
                            const Span<float3> rest_offsets,
+                           const Span<math::Quaternion> rest_rotations,
                            const Span<float> compliances,
+                           const Span<bool> two_way,
                            const Span<int> point_geo,
                            const Span<int> point_local,
                            const Span<float> inv_masses,
+                           const Span<int> group_guides,
+                           const Span<int> group_offsets,
+                           const Span<int> group_tethers,
+                           const Span<math::Quaternion> group_rest_rotations,
                            const float error_scale,
                            MutableSpan<float3> lambdas)
-      : TemplatedConstraintSet<GuideTetherConstraintSet>(point_pairs.size(), affected_geo_indices),
+      : ConstraintSet(int(point_pairs.size()), affected_geo_indices),
         point_pairs_(point_pairs),
         rest_offsets_(rest_offsets),
+        rest_rotations_(rest_rotations),
         compliances_(compliances),
+        two_way_(two_way),
         point_geo_(point_geo),
         point_local_(point_local),
         inv_masses_(inv_masses),
+        group_guides_(group_guides),
+        group_offsets_(group_offsets),
+        group_tethers_(group_tethers),
+        group_rest_rotations_(group_rest_rotations),
         error_scale_(error_scale),
         lambdas_(lambdas)
   {
   }
 
-  void reset_force(const int constraint_i) const
+  int group_num() const
   {
-    lambdas_[constraint_i] = float3(0.0f);
+    return int(group_guides_.size());
   }
 
-  template<typename UpdaterT>
-  void solve_single(const ConstraintSetParams &params,
-                    UpdaterT &updater,
-                    const int constraint_i) const
+  StringRefNull debug_name() const final
   {
-    const int2 &point_pair = point_pairs_[constraint_i];
-    const int geo_i_child = point_geo_[point_pair[0]];
-    const int geo_i_guide = point_geo_[point_pair[1]];
-    const int point_i_child = point_local_[point_pair[0]];
-    const int point_i_guide = point_local_[point_pair[1]];
-    const int geometries_num = params.geometry_refs().size();
-    if (geo_i_child < 0 || geo_i_child >= geometries_num || geo_i_guide < 0 ||
-        geo_i_guide >= geometries_num)
-    {
-      return;
-    }
-    if (point_i_child < 0 || point_i_child >= params.positions(geo_i_child).size() ||
-        point_i_guide < 0 || point_i_guide >= params.positions(geo_i_guide).size())
-    {
-      return;
-    }
+    return "Guide Tether";
+  }
 
-    const GuideTetherResult result = evaluate_guide_tether(
-        params.position(geo_i_child, point_i_child),
-        params.position(geo_i_guide, point_i_guide),
-        rest_offsets_[constraint_i],
-        inv_masses_[point_pair[0]],
-        inv_masses_[point_pair[1]],
-        compliances_[constraint_i] * params.compliance_term_factor,
-        lambdas_[constraint_i]);
-    if (!result.is_active) {
-      return;
+  void reset_forces() override
+  {
+    for (float3 &lambda : lambdas_) {
+      lambda = float3(0.0f);
     }
+  }
 
-    lambdas_[constraint_i] += result.delta_lambda;
-    updater.update_position(geo_i_child, point_i_child, result.offset_child);
-    updater.update_position(geo_i_guide, point_i_guide, result.offset_guide);
-    updater.add_residual_error(geo_i_child, result.residual_error_squared * error_scale_);
+  /**
+   * Solves the tethers of a range of guide groups. The groups of the range have to be disjoint,
+   * which is the case for every guide point: a child point is only attached to one guide.
+   */
+  void solve_groups(const ConstraintSetParams &params,
+                    GaussSeidelUpdater &updater,
+                    const IndexRange group_range) const
+  {
+    const int geometries_num = int(params.geometry_refs().size());
+    const float compliance_factor = params.compliance_term_factor;
+    for (const int group_i : group_range) {
+      const int guide_point = group_guides_[group_i];
+      const int guide_geo = point_geo_[guide_point];
+      const int guide_local = point_local_[guide_point];
+      if (guide_geo < 0 || guide_geo >= geometries_num) {
+        continue;
+      }
+      const Span<float3> guide_positions = params.positions(guide_geo);
+      if (guide_local < 0 || guide_local >= guide_positions.size()) {
+        continue;
+      }
+      const float3 p_guide = guide_positions[guide_local];
+      const float w_guide = inv_masses_[guide_point];
+      const int first_tether = group_offsets_[group_i];
+      const int last_tether = group_offsets_[group_i + 1];
+
+      /* The rest offset of a child is stored relative to the rest frame of its guide, so the wisp
+       * rotates with the guide instead of being pulled back into its rest world orientation. Hair
+       * without a `rotation` attribute (or without `rest_rotation`) keeps the plain world offset. */
+      const Span<math::Quaternion> guide_rotations = params.rotations(guide_geo);
+      const math::Quaternion current_rotation = guide_rotations.is_empty() ?
+                                                    math::Quaternion::identity() :
+                                                    guide_rotations[guide_local];
+      const math::Quaternion delta_rotation = math::normalize(
+          current_rotation * math::invert(group_rest_rotations_[group_i]));
+
+      /* How far the guide moves for all tethers of the group together. */
+      float sum_wg_a = 0.0f;
+      float3 sum_wg_a_c = float3(0.0f);
+      for (int tether_i = first_tether; tether_i < last_tether; tether_i++) {
+        const int constraint_i = group_tethers_[tether_i];
+        const int child_point = point_pairs_[constraint_i][0];
+        const int child_geo = point_geo_[child_point];
+        const int child_local = point_local_[child_point];
+        if (child_geo < 0 || child_geo >= geometries_num) {
+          continue;
+        }
+        const Span<float3> child_positions = params.positions(child_geo);
+        if (child_local < 0 || child_local >= child_positions.size()) {
+          continue;
+        }
+        const float w_child = inv_masses_[child_point];
+        const float alpha = compliances_[constraint_i] * compliance_factor;
+        if (!(w_child + alpha > 0.0f)) {
+          continue;
+        }
+        const float inv_weight = 1.0f / (w_child + alpha);
+        const float wg = two_way_[constraint_i] ? w_guide : 0.0f;
+        const float3 rest_offset = math::transform_point(delta_rotation,
+                                                        rest_offsets_[constraint_i]);
+        const float3 error = child_positions[child_local] - p_guide - rest_offset +
+                             alpha * lambdas_[constraint_i];
+        sum_wg_a += wg * inv_weight;
+        sum_wg_a_c += error * (wg * inv_weight);
+      }
+      const float3 G = sum_wg_a > 0.0f ? -sum_wg_a_c / (1.0f + sum_wg_a) : float3(0.0f);
+
+      /* Move the children (and collect the residual error). */
+      for (int tether_i = first_tether; tether_i < last_tether; tether_i++) {
+        const int constraint_i = group_tethers_[tether_i];
+        const int child_point = point_pairs_[constraint_i][0];
+        const int child_geo = point_geo_[child_point];
+        const int child_local = point_local_[child_point];
+        if (child_geo < 0 || child_geo >= geometries_num) {
+          continue;
+        }
+        const Span<float3> child_positions = params.positions(child_geo);
+        if (child_local < 0 || child_local >= child_positions.size()) {
+          continue;
+        }
+        const float w_child = inv_masses_[child_point];
+        const float alpha = compliances_[constraint_i] * compliance_factor;
+        if (!(w_child + alpha > 0.0f)) {
+          continue;
+        }
+        const float3 delta = child_positions[child_local] - p_guide -
+                             math::transform_point(delta_rotation, rest_offsets_[constraint_i]);
+        const float3 error = delta + alpha * lambdas_[constraint_i];
+        const float3 lambda = -(error + G) / (w_child + alpha);
+        lambdas_[constraint_i] += lambda;
+        updater.update_position(child_geo, child_local, w_child * lambda);
+        updater.add_residual_error(child_geo, math::length_squared(delta) * error_scale_);
+      }
+
+      if (!math::is_zero(G)) {
+        updater.update_position(guide_geo, guide_local, -G);
+      }
+    }
+  }
+
+  /** Generic per tether solve, used when the set is solved through the color interface. */
+  void solve_sequential(const ConstraintSetParams &params,
+                        GaussSeidelUpdater &updater,
+                        const IndexMask &mask) override
+  {
+    mask.foreach_index([&](const int64_t tether_i) {
+      const int child_point = point_pairs_[tether_i][0];
+      const int guide_point = point_pairs_[tether_i][1];
+      const int child_geo = point_geo_[child_point];
+      const int guide_geo = point_geo_[guide_point];
+      const int child_local = point_local_[child_point];
+      const int guide_local = point_local_[guide_point];
+      if (child_geo < 0 || guide_geo < 0 ||
+          child_local >= params.positions(child_geo).size() ||
+          guide_local >= params.positions(guide_geo).size())
+      {
+        return;
+      }
+      const float inv_m_guide = two_way_[tether_i] ? inv_masses_[guide_point] : 0.0f;
+      const Span<math::Quaternion> guide_rotations = params.rotations(guide_geo);
+      const math::Quaternion current_rotation = guide_rotations.is_empty() ?
+                                                    math::Quaternion::identity() :
+                                                    guide_rotations[guide_local];
+      const math::Quaternion delta_rotation = math::normalize(
+          current_rotation * math::invert(rest_rotations_[tether_i]));
+      const float3 rest_offset = math::transform_point(delta_rotation, rest_offsets_[tether_i]);
+      const GuideTetherResult result = evaluate_guide_tether(
+          params.position(child_geo, child_local),
+          params.position(guide_geo, guide_local),
+          rest_offset,
+          inv_masses_[child_point],
+          inv_m_guide,
+          compliances_[tether_i] * params.compliance_term_factor,
+          lambdas_[tether_i]);
+      if (!result.is_active) {
+        return;
+      }
+      lambdas_[tether_i] += result.delta_lambda;
+      updater.update_position(child_geo, child_local, result.offset_child);
+      if (!math::is_zero(result.offset_guide)) {
+        updater.update_position(guide_geo, guide_local, result.offset_guide);
+      }
+      updater.add_residual_error(child_geo, result.residual_error_squared * error_scale_);
+    });
   }
 
   ConstraintColoring color_constraints(LinearAllocator<> &memory) const override

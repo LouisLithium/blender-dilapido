@@ -329,6 +329,10 @@ static Array<BodyState> read_point_body_states(const PointCloud &pointcloud)
       attributes.lookup_or_default<float>("linear_damping", AttrDomain::Point, 0.05f).varray;
   const VArray<float> angular_dampings =
       attributes.lookup_or_default<float>("angular_damping", AttrDomain::Point, 0.05f).varray;
+  const VArray<float> frictions =
+      attributes.lookup_or_default<float>("friction", AttrDomain::Point, 0.6f).varray;
+  const VArray<float> restitutions =
+      attributes.lookup_or_default<float>("restitution", AttrDomain::Point, 0.0f).varray;
 
   Array<BodyState> states(pointcloud.totpoint);
   for (const int i : states.index_range()) {
@@ -343,6 +347,8 @@ static Array<BodyState> read_point_body_states(const PointCloud &pointcloud)
     state.mass = masses[i];
     state.linear_damping = linear_dampings[i];
     state.angular_damping = angular_dampings[i];
+    state.friction = frictions[i];
+    state.restitution = restitutions[i];
   }
   return states;
 }
@@ -408,6 +414,10 @@ static Array<BodyState> read_instance_body_states(const bke::Instances &instance
       attributes.lookup_or_default<float>("linear_damping", AttrDomain::Instance, 0.05f).varray;
   const VArray<float> angular_dampings =
       attributes.lookup_or_default<float>("angular_damping", AttrDomain::Instance, 0.05f).varray;
+  const VArray<float> frictions =
+      attributes.lookup_or_default<float>("friction", AttrDomain::Instance, 0.6f).varray;
+  const VArray<float> restitutions =
+      attributes.lookup_or_default<float>("restitution", AttrDomain::Instance, 0.0f).varray;
   const VArray<bool> animateds =
       attributes.lookup_or_default<bool>("animated", AttrDomain::Instance, false).varray;
   const VArray<bool> actives =
@@ -428,6 +438,8 @@ static Array<BodyState> read_instance_body_states(const bke::Instances &instance
     state.mass = masses[i];
     state.linear_damping = linear_dampings[i];
     state.angular_damping = angular_dampings[i];
+    state.friction = frictions[i];
+    state.restitution = restitutions[i];
     state.animated = animateds[i];
     state.active = actives[i];
   }
@@ -497,6 +509,15 @@ static void collect_body_shapes(const GeometrySet &geometry,
   const VArray<float3> capsule_offsets =
       attributes.lookup_or_default<float3>("shape_offset", AttrDomain::Instance, float3(0.0f))
           .varray;
+  const VArray<float3> box_half_extents =
+      attributes.lookup_or_default<float3>("shape_half_extents",
+                                           AttrDomain::Instance,
+                                           float3(0.1f))
+          .varray;
+  /* Written by `Voronoi Fracture` in shell mode: the pieces are open surfaces, so the collision
+   * shape gets this thickness (0 = not a shell piece). */
+  const VArray<float> shell_thicknesses =
+      attributes.lookup_or_default<float>("shell_thickness", AttrDomain::Instance, 0.0f).varray;
   for (const int i : IndexRange(body_num)) {
     if (shape_types[i] == 1) {
       /* Capsule (ragdoll bones). The instance geometry is only for display, the collision shape
@@ -505,6 +526,24 @@ static void collect_body_shapes(const GeometrySet &geometry,
       shape.type = ShapeType::Capsule;
       shape.capsule_half_height = std::max(capsule_half_heights[i], 0.0f);
       shape.capsule_radius = std::max(capsule_radii[i], 1.0e-3f);
+      shape.local_offset = capsule_offsets[i];
+      continue;
+    }
+    if (shape_types[i] == 2) {
+      /* Cylinder (wheels). The local Y axis is the axle, matching the instance display mesh. */
+      BodyShape &shape = r_shapes[i];
+      shape.type = ShapeType::Cylinder;
+      shape.cylinder_half_height = std::max(capsule_half_heights[i], 0.0f);
+      shape.cylinder_radius = std::max(capsule_radii[i], 1.0e-3f);
+      shape.local_offset = capsule_offsets[i];
+      continue;
+    }
+    if (shape_types[i] == 3) {
+      /* Explicit box. The display mesh can be a simple cube for every body; the collision shape
+       * comes from `shape_half_extents` (chassis, carriers, small mechanism parts). */
+      BodyShape &shape = r_shapes[i];
+      shape.type = ShapeType::Box;
+      shape.half_extents = math::max(box_half_extents[i], float3(1.0e-3f));
       shape.local_offset = capsule_offsets[i];
       continue;
     }
@@ -525,11 +564,91 @@ static void collect_body_shapes(const GeometrySet &geometry,
     if (verts.size() < 4) {
       continue;
     }
+    /* Only the vertices that a face actually uses. A mesh can carry loose vertices (a fracture used
+     * to leave them behind, and imported meshes often do), and they would blow up the collision hull
+     * far beyond the piece. */
+    const Span<int> corner_verts = mesh->corner_verts();
+    Array<bool> vert_used(verts.size(), false);
+    for (const int corner_vert : corner_verts) {
+      vert_used[corner_vert] = true;
+    }
+    Vector<int> used_verts;
+    for (const int v : verts.index_range()) {
+      if (vert_used[v]) {
+        used_verts.append(v);
+      }
+    }
+    if (used_verts.size() < 4) {
+      continue;
+    }
     BodyShape &shape = r_shapes[i];
     shape.type = ShapeType::ConvexHull;
     shape.points_start = int(r_points.size());
-    for (const float3 &p : verts) {
-      r_points.append(p);
+
+    /* Average surface normal, how far the piece bends away from it and how well the face normals
+     * agree (the length of the area weighted normal divided by the total triangle area). A single
+     * sided patch scores 1, two opposite sheets (the top and the bottom of a thin wall falling into
+     * the same cell) cancel out to ~0. */
+    float3 normal_accum(0.0f);
+    float area_accum = 0.0f;
+    for (const int3 &tri : mesh->corner_tris()) {
+      const float3 &a = verts[corner_verts[tri.x]];
+      const float3 &b = verts[corner_verts[tri.y]];
+      const float3 &c = verts[corner_verts[tri.z]];
+      const float3 cross = math::cross(b - a, c - a);
+      normal_accum += cross;
+      area_accum += math::length(cross);
+    }
+    float deviation = 0.0f;
+    float strength = 0.0f;
+    float3 normal(0.0f);
+    if (area_accum > 0.0f && math::length_squared(normal_accum) > 0.0f) {
+      normal = math::normalize(normal_accum);
+      float3 center(0.0f);
+      for (const int v : used_verts) {
+        center += verts[v];
+      }
+      center /= float(used_verts.size());
+      for (const int v : used_verts) {
+        deviation = std::max(deviation, std::abs(math::dot(verts[v] - center, normal)));
+      }
+      strength = math::length(normal_accum) / area_accum;
+    }
+
+    /* A sheet (a single quad, a wall without thickness, a piece of a `Voronoi Fracture` in *shell
+     * mode*) has no collision thickness of its own: its hull is a surface, which is far too thin to
+     * be hit reliably (and a sheet whose normal is not axis aligned even used to fall back to a
+     * zero thickness hull that tunnels through everything). Give it `Shell Thickness` by extruding
+     * the piece along its own surface normal: the hull of the two point sets is a prism with the
+     * piece's outline as cross section. Neighbouring coplanar pieces have disjoint outlines, so
+     * their prisms only touch along the shared edge.
+     * The extrusion is symmetric (half the thickness on each side of the sheet), because the winding
+     * of an open piece is not dependable: `Voronoi Fracture` recalculates the face normals per piece,
+     * and a one sided prism then ends up on the wrong side for some pieces (measured: an
+     * axis aligned shell dropped through the floor instead of landing).
+     * A piece that already has thickness of its own (a solid cell, the top *and* the bottom sheet of
+     * a thin wall falling into the same cell, a strongly curved patch) keeps the plain hull:
+     * extruding it would inflate it into its neighbours. */
+    const float thickness = std::max(shell_thicknesses[i], 0.005f);
+    const bool is_sheet = strength >= 0.98f && deviation <= 0.25f * thickness;
+    if (is_sheet) {
+      /* Both sides: the prism is centred on the visual sheet. */
+      const float3 offset = normal * (0.5f * thickness);
+      for (const int v : used_verts) {
+        r_points.append(verts[v] - offset);
+        r_points.append(verts[v] + offset);
+      }
+      if (std::getenv("BLENDER_RBD_DEBUG") != nullptr) {
+        printf("RBD_DEBUG sheet body (%d points, deviation %.4f m), extruded to %.3f m\n",
+               int(used_verts.size()),
+               double(deviation),
+               double(thickness));
+      }
+    }
+    else {
+      for (const int v : used_verts) {
+        r_points.append(verts[v]);
+      }
     }
     shape.points_count = int(r_points.size()) - shape.points_start;
   }
@@ -567,6 +686,18 @@ struct RawConstraint {
   float3 hinge_axis = float3(1.0f, 0.0f, 0.0f);
   float distance_min = 0.0f;
   float distance_max = 0.0f;
+  /** Slider (type 6) travel, 0/0 = no end stops. */
+  float slider_min = 0.0f;
+  float slider_max = 0.0f;
+  /** Runtime motor settings (applied to the live constraint, not part of the world signature). */
+  int motor_state = 0;
+  float motor_target = 0.0f;
+  float motor_max_force = 0.0f;
+  float motor_frequency = 2.0f;
+  float motor_damping = 1.0f;
+  float motor_friction = 0.0f;
+  /** Stable id of the joint point, for matching live `Joint Controls`. */
+  int joint_id = -1;
   bool disable_collision = true;
   /** 0 = disable on break, 1 = replace with a soft constraint. */
   int fallback = 0;
@@ -707,6 +838,24 @@ static Vector<RawConstraint> read_constraints(const PointCloud &pointcloud, cons
       attributes.lookup_or_default<float>("distance_min", AttrDomain::Point, 0.0f).varray;
   const VArray<float> distance_maxs =
       attributes.lookup_or_default<float>("distance_max", AttrDomain::Point, 0.0f).varray;
+  const VArray<float> slider_mins =
+      attributes.lookup_or_default<float>("slider_min", AttrDomain::Point, 0.0f).varray;
+  const VArray<float> slider_maxs =
+      attributes.lookup_or_default<float>("slider_max", AttrDomain::Point, 0.0f).varray;
+  const VArray<int> motor_states =
+      attributes.lookup_or_default<int>("motor_state", AttrDomain::Point, 0).varray;
+  const VArray<float> motor_targets =
+      attributes.lookup_or_default<float>("motor_target", AttrDomain::Point, 0.0f).varray;
+  const VArray<float> motor_max_forces =
+      attributes.lookup_or_default<float>("motor_max_force", AttrDomain::Point, 0.0f).varray;
+  const VArray<float> motor_frequencies =
+      attributes.lookup_or_default<float>("motor_frequency", AttrDomain::Point, 2.0f).varray;
+  const VArray<float> motor_dampings =
+      attributes.lookup_or_default<float>("motor_damping", AttrDomain::Point, 1.0f).varray;
+  const VArray<float> motor_frictions =
+      attributes.lookup_or_default<float>("motor_friction", AttrDomain::Point, 0.0f).varray;
+  const VArray<int> joint_ids =
+      attributes.lookup_or_default<int>("joint_id", AttrDomain::Point, -1).varray;
   const VArray<bool> disable_collisions =
       attributes.lookup_or_default<bool>("disable_collision", AttrDomain::Point, true).varray;
 
@@ -740,12 +889,160 @@ static Vector<RawConstraint> read_constraints(const PointCloud &pointcloud, cons
     constraint.hinge_axis = hinge_axes[i];
     constraint.distance_min = distance_mins[i];
     constraint.distance_max = distance_maxs[i];
+    constraint.slider_min = slider_mins[i];
+    constraint.slider_max = slider_maxs[i];
+    constraint.motor_state = motor_states[i];
+    constraint.motor_target = motor_targets[i];
+    constraint.motor_max_force = motor_max_forces[i];
+    constraint.motor_frequency = motor_frequencies[i];
+    constraint.motor_damping = motor_dampings[i];
+    constraint.motor_friction = motor_frictions[i];
+    constraint.joint_id = joint_ids[i];
     constraint.disable_collision = disable_collisions[i];
     constraint.source_path = path;
     constraint.source_point = i;
     constraints.append(constraint);
   }
   return constraints;
+}
+
+/**
+ * One entry of the live `Joint Controls` geometry. Only the fields that exist in that geometry
+ * override the values authored on the constraint cloud, so a controller can, for example, only
+ * write `motor_target` and leave the motor mode and force limits to the joint node.
+ */
+struct RawJointControl {
+  int joint_id = -1;
+  int piece_id = -1;
+  bool has_motor_state = false;
+  int motor_state = 0;
+  bool has_motor_target = false;
+  float motor_target = 0.0f;
+  bool has_motor_max_force = false;
+  float motor_max_force = 0.0f;
+  bool has_motor_frequency = false;
+  float motor_frequency = 2.0f;
+  bool has_motor_damping = false;
+  float motor_damping = 1.0f;
+  bool has_motor_friction = false;
+  float motor_friction = 0.0f;
+};
+
+/** Read the live `Joint Controls` geometry (point cloud or mesh vertices). */
+static void read_joint_controls(const GeometrySet &geometry, Vector<RawJointControl> &r_controls)
+{
+  std::optional<bke::AttributeAccessor> attributes_holder;
+  int count = 0;
+  if (const PointCloud *pointcloud = geometry.get_pointcloud()) {
+    attributes_holder.emplace(pointcloud->attributes());
+    count = pointcloud->totpoint;
+  }
+  else if (const Mesh *mesh = geometry.get_mesh()) {
+    attributes_holder.emplace(mesh->attributes());
+    count = mesh->verts_num;
+  }
+  if (!attributes_holder.has_value() || count == 0) {
+    return;
+  }
+  const bke::AttributeAccessor &attributes = *attributes_holder;
+  const bool has_state = attributes.contains("motor_state");
+  const bool has_target = attributes.contains("motor_target");
+  const bool has_max_force = attributes.contains("motor_max_force");
+  const bool has_frequency = attributes.contains("motor_frequency");
+  const bool has_damping = attributes.contains("motor_damping");
+  const bool has_friction = attributes.contains("motor_friction");
+  const VArray<int> joint_ids =
+      attributes.lookup_or_default<int>("joint_id", AttrDomain::Point, -1).varray;
+  const VArray<int> piece_ids =
+      attributes.lookup_or_default<int>("piece_id", AttrDomain::Point, -1).varray;
+  const VArray<int> states = attributes.lookup_or_default<int>("motor_state", AttrDomain::Point, 0)
+                                 .varray;
+  const VArray<float> targets =
+      attributes.lookup_or_default<float>("motor_target", AttrDomain::Point, 0.0f).varray;
+  const VArray<float> max_forces =
+      attributes.lookup_or_default<float>("motor_max_force", AttrDomain::Point, 0.0f).varray;
+  const VArray<float> frequencies =
+      attributes.lookup_or_default<float>("motor_frequency", AttrDomain::Point, 2.0f).varray;
+  const VArray<float> dampings =
+      attributes.lookup_or_default<float>("motor_damping", AttrDomain::Point, 1.0f).varray;
+  const VArray<float> frictions =
+      attributes.lookup_or_default<float>("motor_friction", AttrDomain::Point, 0.0f).varray;
+  for (const int i : IndexRange(count)) {
+    RawJointControl joint_control;
+    joint_control.joint_id = joint_ids[i];
+    joint_control.piece_id = piece_ids[i];
+    if (has_state) {
+      joint_control.has_motor_state = true;
+      joint_control.motor_state = states[i];
+    }
+    if (has_target) {
+      joint_control.has_motor_target = true;
+      joint_control.motor_target = targets[i];
+    }
+    if (has_max_force) {
+      joint_control.has_motor_max_force = true;
+      joint_control.motor_max_force = max_forces[i];
+    }
+    if (has_frequency) {
+      joint_control.has_motor_frequency = true;
+      joint_control.motor_frequency = frequencies[i];
+    }
+    if (has_damping) {
+      joint_control.has_motor_damping = true;
+      joint_control.motor_damping = dampings[i];
+    }
+    if (has_friction) {
+      joint_control.has_motor_friction = true;
+      joint_control.motor_friction = frictions[i];
+    }
+    r_controls.append(joint_control);
+  }
+}
+
+/**
+ * Overlay the live joint_control values onto the constraints. Matching is by `joint_id` when the joint_control
+ * has one, by `piece_id` (either body of the joint) otherwise, and by index as the last resort.
+ */
+static void apply_joint_controls(Vector<RawConstraint> &r_constraints,
+                                 Span<const RawJointControl> controls)
+{
+  for (const int control_i : controls.index_range()) {
+    const RawJointControl &joint_control = controls[control_i];
+    for (const int constraint_i : r_constraints.index_range()) {
+      RawConstraint &constraint = r_constraints[constraint_i];
+      bool matches = false;
+      if (joint_control.joint_id >= 0) {
+        matches = constraint.joint_id == joint_control.joint_id;
+      }
+      else if (joint_control.piece_id >= 0) {
+        matches = constraint.body_a == joint_control.piece_id || constraint.body_b == joint_control.piece_id;
+      }
+      else {
+        matches = constraint_i == control_i;
+      }
+      if (!matches) {
+        continue;
+      }
+      if (joint_control.has_motor_state) {
+        constraint.motor_state = joint_control.motor_state;
+      }
+      if (joint_control.has_motor_target) {
+        constraint.motor_target = joint_control.motor_target;
+      }
+      if (joint_control.has_motor_max_force) {
+        constraint.motor_max_force = joint_control.motor_max_force;
+      }
+      if (joint_control.has_motor_frequency) {
+        constraint.motor_frequency = joint_control.motor_frequency;
+      }
+      if (joint_control.has_motor_damping) {
+        constraint.motor_damping = joint_control.motor_damping;
+      }
+      if (joint_control.has_motor_friction) {
+        constraint.motor_friction = joint_control.motor_friction;
+      }
+    }
+  }
 }
 
 /** Returns true if the point cloud carries per-body motors (active ragdoll servo). */
@@ -1043,6 +1340,12 @@ static void node_geo_exec(GeoNodeExecParams params)
   Vector<std::string> body_force_paths;
   Vector<RawMotor> raw_motors;
   for (const StringRef path : paths) {
+    /* The live joint controls are data for the constraints, not a body/constraint set. They are
+     * read below; skip them here so a control cloud that copies the constraint attributes cannot
+     * duplicate the constraints (or be simulated as bodies). */
+    if (path == "joint_controls") {
+      continue;
+    }
     const GeometrySet *geometry = world.lookup_path_ptr<GeometrySet>(path);
     if (!geometry || !geometry->has_pointcloud()) {
       continue;
@@ -1065,6 +1368,15 @@ static void node_geo_exec(GeoNodeExecParams params)
     else if (is_motor_cloud(*pointcloud)) {
       read_motors(*pointcloud, raw_motors);
     }
+  }
+  /* Live joint controls: a geometry in the world at `joint_controls`, re-stored every frame by the
+   * asset. They only override the runtime motor fields, so the constraints stay structural. */
+  Vector<RawJointControl> raw_joint_controls;
+  if (const GeometrySet *controls = world.lookup_path_ptr<GeometrySet>("joint_controls")) {
+    read_joint_controls(*controls, raw_joint_controls);
+    apply_joint_controls(
+        raw_constraints,
+        Span<const RawJointControl>(raw_joint_controls.data(), raw_joint_controls.size()));
   }
   Array<ConstraintFeedback> constraint_feedback(raw_constraints.size());
   /* Joint frames re-based on the frame a body switches from animation to simulation. Indexed by
@@ -1136,6 +1448,9 @@ static void node_geo_exec(GeoNodeExecParams params)
   RBD_TRACE(
       "rbd trace: paths=%d raw_constraints=%d\n", int(paths.size()), int(raw_constraints.size()));
   for (const StringRef path : paths) {
+    if (path == "joint_controls") {
+      continue;
+    }
     GeometrySet *geometry = world.lookup_path_for_write_ptr<GeometrySet>(path);
     if (!geometry) {
       continue;
@@ -1332,6 +1647,15 @@ static void node_geo_exec(GeoNodeExecParams params)
       def.hinge_axis = raw.hinge_axis;
       def.distance_min = std::max(raw.distance_min, 0.0f);
       def.distance_max = std::max(raw.distance_max, def.distance_min);
+      def.slider_min = std::min(raw.slider_min, 0.0f);
+      def.slider_max = std::max(raw.slider_max, 0.0f);
+      def.motor_state = raw.motor_state;
+      def.motor_target = raw.motor_target;
+      def.motor_max_force = raw.motor_max_force;
+      def.motor_frequency = raw.motor_frequency;
+      def.motor_damping = raw.motor_damping;
+      def.motor_friction = raw.motor_friction;
+      def.joint_id = raw.joint_id;
       def.disable_collision = raw.disable_collision;
       constraint_source[constraints.size()] = raw_i;
       constraints.append(def);
@@ -1429,6 +1753,12 @@ static void node_geo_exec(GeoNodeExecParams params)
       if (!had_enabled) {
         enabled.span.fill(true);
       }
+      /* True only on the frame the constraint broke (or fell back to a spring). The cloud persists
+       * in the simulation zone, so the flag is cleared first: consumers (an effect that spawns
+       * debris at the seam, for example) can rely on it being a one frame event. */
+      bke::SpanAttributeWriter<bool> just_broke = attributes.lookup_or_add_for_write_span<bool>(
+          "just_broke", AttrDomain::Point);
+      just_broke.span.fill(false);
       bke::SpanAttributeWriter<int> types = attributes.lookup_or_add_for_write_span<int>(
           "type", AttrDomain::Point);
       bke::SpanAttributeWriter<float3> anchor_a = attributes.lookup_or_add_for_write_span<float3>(
@@ -1446,6 +1776,14 @@ static void node_geo_exec(GeoNodeExecParams params)
           attributes.lookup_or_add_for_write_span<float3>("body_a_world", AttrDomain::Point);
       bke::SpanAttributeWriter<float3> body_b_world =
           attributes.lookup_or_add_for_write_span<float3>("body_b_world", AttrDomain::Point);
+      /* Joint state (hinge angle / slider travel and their velocities / motor force), so a HUD or a
+       * controller can read it from the Constraints output. Zero for constraints without one. */
+      bke::SpanAttributeWriter<float> joint_positions =
+          attributes.lookup_or_add_for_write_span<float>("joint_position", AttrDomain::Point);
+      bke::SpanAttributeWriter<float> joint_velocities =
+          attributes.lookup_or_add_for_write_span<float>("joint_velocity", AttrDomain::Point);
+      bke::SpanAttributeWriter<float> joint_forces =
+          attributes.lookup_or_add_for_write_span<float>("joint_force", AttrDomain::Point);
       for (const int raw_i : raw_constraints.index_range()) {
         const ConstraintFeedback &feedback = constraint_feedback[raw_i];
         const RawConstraint &raw = raw_constraints[raw_i];
@@ -1457,11 +1795,15 @@ static void node_geo_exec(GeoNodeExecParams params)
           continue;
         }
         if (feedback.result == ConstraintResult::Disabled) {
+          /* `enabled` still holds the value of the previous frame here, so this is exactly the
+           * "was glued, is broken now" transition. */
+          just_broke.span[point] = enabled.span[point];
           enabled.span[point] = false;
         }
         else if (feedback.result == ConstraintResult::SoftFallback) {
           /* A soft fallback is permanent: the constraint becomes a spring and does not break
-           * again. */
+           * again. The first frame of the spring counts as a break too. */
+          just_broke.span[point] = types.span[point] != 1;
           types.span[point] = 1;
           enabled.span[point] = true;
         }
@@ -1476,6 +1818,9 @@ static void node_geo_exec(GeoNodeExecParams params)
           body_a_world.span[point] = feedback.body_a_world;
           body_b_world.span[point] = feedback.body_b_world;
         }
+        joint_positions.span[point] = feedback.has_joint_state ? feedback.joint_position : 0.0f;
+        joint_velocities.span[point] = feedback.has_joint_state ? feedback.joint_velocity : 0.0f;
+        joint_forces.span[point] = feedback.has_joint_state ? feedback.joint_force : 0.0f;
       }
       /* The re-based joint frames are written back as well, so a world rebuild later (warm start
        * disabled, a collider edited, a scrub) does not fall back to the bind pose and snap the
@@ -1506,6 +1851,7 @@ static void node_geo_exec(GeoNodeExecParams params)
         frame_b.finish();
       }
       enabled.finish();
+      just_broke.finish();
       types.finish();
       anchor_a.finish();
       anchor_b.finish();
@@ -1514,6 +1860,9 @@ static void node_geo_exec(GeoNodeExecParams params)
       anchor_b_world.finish();
       body_a_world.finish();
       body_b_world.finish();
+      joint_positions.finish();
+      joint_velocities.finish();
+      joint_forces.finish();
     }
   }
 

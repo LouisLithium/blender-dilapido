@@ -46,6 +46,8 @@
 
 #include "BKE_image.hh"
 
+#include <cstring>
+
 #include "GPU_batch.hh"
 #include "GPU_debug.hh"
 #include "GPU_index_buffer.hh"
@@ -1154,10 +1156,12 @@ inline void PassBase<T>::material_set(Manager &manager,
 
       ImageGPUTextures gputex;
       if (deferred_texture_loading) {
-        gputex = BKE_image_get_gpu_material_texture_try(tex->ima, iuser, use_tile_mapping);
+        gputex = BKE_image_get_gpu_material_texture_try(
+            tex->ima, iuser, use_tile_mapping, uint32_t(-1));
       }
       else {
-        gputex = BKE_image_get_gpu_material_texture(tex->ima, iuser, use_tile_mapping);
+        gputex = BKE_image_get_gpu_material_texture(
+            tex->ima, iuser, use_tile_mapping, uint32_t(-1));
       }
 
       GPUSamplerState sampler_state = tex->sampler_state;
@@ -1186,6 +1190,22 @@ inline void PassBase<T>::material_set(Manager &manager,
           manager.acquire_texture(*gputex.tile_mapping);
           bind_texture(tex->tiled_mapping_name, *gputex.tile_mapping, sampler_state);
         }
+      }
+
+      /* Texture streaming feedback index. Only plain 2D image textures have a
+       * push constant; UDIM/colorband/sky use different sampling paths. */
+      if (tex->tiled_mapping_name[0] == '\0' && tex->info_index_name[0] != '\0') {
+        const uint32_t info_index = tex->ima->runtime->gpu_info_index;
+        /* The offline final pass has its LOD locked and must not sample through
+         * the virtual-tile indirection: pass -1 so the shader uses the plain
+         * texture path. This also avoids stale per-image info between renders. */
+        const bool final_pass = BKE_image_texture_streaming_final_pass();
+        const int info_index_int = (final_pass || info_index == uint32_t(-1)) ?
+                                       -1 :
+                                       int(info_index);
+        float info_index_float;
+        memcpy(&info_index_float, &info_index_int, sizeof(float));
+        push_constant(tex->info_index_name, info_index_float);
       }
     }
     else if (tex->colorband) {

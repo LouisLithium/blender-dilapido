@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
 #include "gpu_shader_bicubic_sampler_lib.glsl"
+#include "gpu_shader_texture_streaming_lib.glsl"
 #include "gpu_shader_tiled_image_lookup_lib.glsl"
 
 [[node]]
@@ -57,31 +58,57 @@ void point_map_to_tube(float3 vin, float3 &vout)
 }
 
 [[node]]
-void node_tex_image_linear(float3 co, sampler2D ima, float4 &color, float &alpha)
+void node_tex_image_linear(float3 co, sampler2D ima, float ima_info_float, float4 &color, float &alpha)
 {
+  int ima_info = floatBitsToInt(ima_info_float);
 #ifdef GPU_FRAGMENT_SHADER
   float2 dx = gpu_dfdx(co.xy) * texture_lod_bias_get();
   float2 dy = gpu_dfdy(co.xy) * texture_lod_bias_get();
 
+#  if defined(USE_TEXTURE_STREAMING) && defined(USE_TEXTURE_VT)
+  color = texture_streaming_vt_sample(
+      ima, vt_atlas_tx, vt_page_table_tx, vt_tail_atlas_tx, ima_info, co.xy, dx, dy);
+#  else
+  /* Production path: sample the streamed mip texture directly. The tile-VT
+   * atlas is experimental (page 0 correctness is unresolved) and is only
+   * enabled for its dedicated tests. */
   color = textureGrad(ima, co.xy, dx, dy);
+#  endif
+  texture_streaming_write_feedback(ima_info, co.xy, dx, dy);
 #else
   color = texture(ima, co.xy);
+  texture_streaming_write_feedback_max(ima_info);
 #endif
 
   alpha = color.a;
 }
 
 [[node]]
-void node_tex_image_cubic(float3 co, sampler2D ima, float4 &color, float &alpha)
+void node_tex_image_cubic(float3 co, sampler2D ima, float ima_info_float, float4 &color, float &alpha)
 {
+  int ima_info = floatBitsToInt(ima_info_float);
   color = texture_bicubic(ima, co.xy);
   alpha = color.a;
+
+#ifdef GPU_FRAGMENT_SHADER
+  float2 dx = gpu_dfdx(co.xy) * texture_lod_bias_get();
+  float2 dy = gpu_dfdy(co.xy) * texture_lod_bias_get();
+  texture_streaming_write_feedback(ima_info, co.xy, dx, dy);
+#else
+  texture_streaming_write_feedback_max(ima_info);
+#endif
 }
 
 [[node]]
-void tex_box_sample_linear(
-    float3 texco, float3 N, sampler2D ima, float4 &color1, float4 &color2, float4 &color3)
+void tex_box_sample_linear(float3 texco,
+                           float3 N,
+                           sampler2D ima,
+                           float ima_info_float,
+                           float4 &color1,
+                           float4 &color2,
+                           float4 &color3)
 {
+  texture_streaming_write_feedback_max(floatBitsToInt(ima_info_float));
   /* X projection */
   float2 uv = texco.yz;
   if (N.x < 0.0f) {
@@ -103,8 +130,13 @@ void tex_box_sample_linear(
 }
 
 [[node]]
-void tex_box_sample_cubic(
-    float3 texco, float3 N, sampler2D ima, float4 &color1, float4 &color2, float4 &color3)
+void tex_box_sample_cubic(float3 texco,
+                          float3 N,
+                          sampler2D ima,
+                          float ima_info_float,
+                          float4 &color1,
+                          float4 &color2,
+                          float4 &color3)
 {
   float alpha;
   /* X projection */
@@ -112,19 +144,19 @@ void tex_box_sample_cubic(
   if (N.x < 0.0f) {
     uv.x = 1.0f - uv.x;
   }
-  node_tex_image_cubic(uv.xyy, ima, color1, alpha);
+  node_tex_image_cubic(uv.xyy, ima, ima_info_float, color1, alpha);
   /* Y projection */
   uv = texco.xz;
   if (N.y > 0.0f) {
     uv.x = 1.0f - uv.x;
   }
-  node_tex_image_cubic(uv.xyy, ima, color2, alpha);
+  node_tex_image_cubic(uv.xyy, ima, ima_info_float, color2, alpha);
   /* Z projection */
   uv = texco.yx;
   if (N.z > 0.0f) {
     uv.x = 1.0f - uv.x;
   }
-  node_tex_image_cubic(uv.xyy, ima, color3, alpha);
+  node_tex_image_cubic(uv.xyy, ima, ima_info_float, color3, alpha);
 }
 
 [[node]]

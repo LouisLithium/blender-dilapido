@@ -42,11 +42,13 @@
 #include "GEO_xpbd_constraint_distance.hh"
 #include "GEO_xpbd_constraint_friction_edge.hh"
 #include "GEO_xpbd_constraint_friction_face.hh"
+#include "GEO_xpbd_constraint_glue.hh"
 #include "GEO_xpbd_constraint_grain.hh"
 #include "GEO_xpbd_constraint_guide_tether.hh"
 #include "GEO_xpbd_constraint_pin_position.hh"
 #include "GEO_xpbd_constraint_pin_rotation.hh"
 #include "GEO_xpbd_constraint_point_contact.hh"
+#include "GEO_xpbd_constraint_point_face.hh"
 #include "GEO_xpbd_constraint_segment_contact.hh"
 #include "GEO_xpbd_constraint_segment_face.hh"
 #include "GEO_xpbd_constraint_shape_matching.hh"
@@ -99,6 +101,7 @@ constexpr StringRefNull hair_contact_thickness = "puncliga_hair_contact_thicknes
 constexpr StringRefNull same_strand_collision = "puncliga_same_strand_collision";
 constexpr StringRefNull guide_tether = "puncliga_guide_tether";
 constexpr StringRefNull tether_compliance = "puncliga_tether_compliance";
+constexpr StringRefNull guide_tether_two_way = "puncliga_guide_tether_two_way";
 constexpr StringRefNull shape_matching = "puncliga_shape_matching";
 constexpr StringRefNull shape_group = "puncliga_shape_group";
 constexpr StringRefNull shape_stiffness = "puncliga_shape_stiffness";
@@ -116,6 +119,17 @@ constexpr StringRefNull grain_clump_speed = "puncliga_grain_clump_speed";
 constexpr StringRefNull grain_clump_id = "puncliga_grain_clump_id";
 constexpr StringRefNull grain_clump_rest = "puncliga_grain_clump_rest";
 constexpr StringRefNull grain_clump_cooldown = "puncliga_grain_clump_cooldown";
+constexpr StringRefNull glue_group = "puncliga_glue_group";
+constexpr StringRefNull glue_radius = "puncliga_glue_radius";
+constexpr StringRefNull glue_compliance = "puncliga_glue_compliance";
+constexpr StringRefNull glue_break_distance = "puncliga_glue_break_distance";
+constexpr StringRefNull glue_break_force = "puncliga_glue_break_force";
+constexpr StringRefNull glue_max_bonds = "puncliga_glue_max_bonds";
+constexpr StringRefNull glue_repair = "puncliga_glue_repair";
+constexpr StringRefNull glue_collide = "puncliga_glue_collide";
+constexpr StringRefNull glue_broken = "puncliga_glue_broken";
+constexpr StringRefNull pin_weight = "puncliga_pin_weight";
+constexpr StringRefNull pin_target = "puncliga_pin_target";
 
 }  // namespace attribute_names
 
@@ -728,6 +742,20 @@ struct GeometryData {
 
   Array<bool> is_hard_pinned;
 
+  /**
+   * `Puncliga Pin` blend: how much a point follows its animated position instead of the solve.
+   * The weight is already converted to the per substep value, so applying it `substeps` times closes
+   * the same fraction of the gap as the authored value does once per frame.
+   */
+  Array<float> pin_weights;
+  Array<float3> pin_targets;
+  bool pin_blend_active = false;
+  /**
+   * True when the asset adds a `Pin Positions` constraint for this geometry: that constraint already
+   * enforces a weight of 1 (a hard pin), so the blend must leave those points to it.
+   */
+  bool pin_blend_skip_full = false;
+
   Vector<DampingConstraintUsage> damping_constraints;
   Vector<PinPositionConstraintUsage> pin_position_constraints;
   Vector<PinRotationConstraintUsage> pin_rotation_constraints;
@@ -846,6 +874,21 @@ struct HairSolidContact {
   float min_distance = 0.0f;
 };
 
+/** One contact between a granular particle and a triangle of a cloth or a soft body. */
+struct GrainFaceContact {
+  /** Global point index of the grain. */
+  int grain = -1;
+  /** Global point indices of the triangle corners. */
+  int3 triangle = int3(0);
+  /** Unit direction that pushes the grain away from the surface. */
+  float3 normal = float3(0.0f);
+  /** Barycentric weights of the closest point on the triangle. */
+  float3 face_weights = float3(0.0f);
+  float min_distance = 0.0f;
+  float compliance = 0.0f;
+  float friction = 0.0f;
+};
+
 /**
  * Segment/triangle contacts between the hair and the cloth/soft bodies it shares a world with.
  *
@@ -867,6 +910,14 @@ struct HairSolidContacts {
 
   /** Triangles of the solids, in the global point space. */
   Vector<int3> triangle_points;
+  /**
+   * Solids without faces (granular particles, sphere packed rigid bodies, point clouds) are
+   * contacted as spheres instead: every one of these global points is a sphere with the radius
+   * stored in the same slot of #sphere_radii.
+   */
+  Vector<int> sphere_points;
+  Vector<float> sphere_radii;
+  Vector<float> sphere_thickness;
 
   /** For the debug output of the constraint set. */
   Vector<int> affected_geo_indices;
@@ -884,7 +935,8 @@ struct HairSolidContacts {
 
   bool is_empty() const
   {
-    return segment_point_a.is_empty() || triangle_points.is_empty();
+    return segment_point_a.is_empty() ||
+           (triangle_points.is_empty() && sphere_points.is_empty());
   }
 };
 
@@ -904,12 +956,81 @@ struct GuideTetherContacts {
 
   /** Child point index and guide point index (global) per tether. */
   Vector<int2> point_pairs;
+  /** Rest offset in the rest frame of the guide (and the guide rest rotation itself per tether). */
   Vector<float3> rest_offsets;
+  Vector<math::Quaternion> guide_rest_rotations;
   Vector<float> compliances;
+  /** Two way tethers can push their guide, one way tethers only move the child. */
+  Vector<bool> two_way;
   Array<float3> lambdas;
-  xpbd::ConstraintColoring coloring;
+
+  /** Every guide point with at least one tether, and the tethers of each guide (CSR). */
+  Vector<int> group_guides;
+  Array<int> group_offsets;
+  Array<int> group_tethers;
+  Vector<math::Quaternion> group_rest_rotations;
   std::optional<xpbd::GuideTetherConstraintSet> constraint_set;
   Vector<int> affected_geo_indices;
+
+  bool is_empty() const
+  {
+    return point_pairs.is_empty();
+  }
+};
+
+/**
+ * Compliant point to point attachments ("glue") between the simulated geometries.
+ *
+ * The bonds are defined by attributes that the `Puncliga Glue` node writes. Every point with a
+ * `puncliga_glue_group` of at least zero is glued to the points that share its group id and lie
+ * within the glue radius in the *rest* pose. Points of the same connected island (and of the same
+ * shape matched piece) never glue to each other, so a cloth does not glue to itself and the pieces
+ * of a sphere packed rigid body keep their shape matching instead of being welded point by point.
+ *
+ * The bond list, the rest offsets and the parameters are static for the whole frame; only the
+ * `enabled` flag changes while solving, when a bond exceeds its break distance or break force.
+ */
+struct GlueBonds {
+  /** The participating geometries, with the range of the global points that belongs to each. */
+  Vector<int> geometry_data_key;
+  Vector<int> geometry_start;
+  Vector<int> geometry_size;
+  /** For the debug output of the constraint set. */
+  Vector<int> affected_geo_indices;
+
+  /** All points of the participating geometries, in one global index space. */
+  Vector<int> point_geo;
+  Vector<int> point_local;
+  Vector<float> point_inv_mass;
+  /** Written back to the geometry so a broken point stays broken across frames. */
+  Array<bool> point_broken;
+
+  Array<int2> point_pairs;
+  /** Rest distance of every bond and the direction of the rest offset (for coincident points). */
+  Array<float> rest_lengths;
+  Array<float3> rest_directions;
+  Array<float> compliances;
+  Array<float> break_distances;
+  Array<float> break_forces;
+  Array<bool> enabled;
+  Array<uint8_t> break_flags;
+  Array<float> lambdas;
+  /** Set by any bond that has to break, so the solver only walks the list when something happened. */
+  std::shared_ptr<std::atomic<bool>> any_break = std::make_shared<std::atomic<bool>>(false);
+
+  /**
+   * Glue island of every participating point. A glue island is the connected component of the
+   * bond graph, i.e. the assembly of bodies that the glue turned into one object. The self contact
+   * pass uses it to skip the contacts *between* glued bodies (like the points of one island in the
+   * rest pose filter) while keeping the contacts of the assembly with everything else.
+   */
+  Array<int> point_island;
+  Array<bool> island_no_collide;
+  /** `(data_key_i << 32) | local_i` -> glue island, for the points that take part. */
+  Map<int64_t, int> island_by_point;
+
+  xpbd::ConstraintColoring coloring;
+  std::optional<xpbd::GlueConstraintSet> constraint_set;
 
   bool is_empty() const
   {
@@ -1089,6 +1210,85 @@ static void hair_solid_range_query_callback(void *user_data,
   query.out->append(contact);
 }
 
+/** Query state of one grain against one solid BVH (see `BLI_bvhtree_range_query`). */
+struct GrainFaceRangeQuery {
+  const CoupledSurface *surface = nullptr;
+  int surface_point_start = 0;
+  int grain = -1;
+  float3 grain_position = float3(0.0f);
+  float grain_radius = 0.0f;
+  float grain_thickness = 0.0f;
+  /** Largest collision radius of the surface (conservative for the contact distance). */
+  float solid_radius = 0.0f;
+  float grain_softness = 0.0f;
+  float grain_friction = 0.0f;
+  float solid_friction = 0.0f;
+  Vector<GrainFaceContact> *out = nullptr;
+  int output_start = 0;
+  int max_contacts = 16;
+};
+
+static void grain_face_range_query_callback(void *user_data,
+                                            const int index,
+                                            const float * /*co*/,
+                                            const float /*dist_sq*/)
+{
+  GrainFaceRangeQuery &query = *static_cast<GrainFaceRangeQuery *>(user_data);
+  if (query.out->size() - query.output_start >= query.max_contacts) {
+    return;
+  }
+  const Mesh &mesh = *query.surface->mesh;
+  const Span<int3> corner_tris = mesh.corner_tris();
+  if (index < 0 || index >= corner_tris.size()) {
+    return;
+  }
+  const Span<int> corner_verts = mesh.corner_verts();
+  const Span<float3> positions = mesh.vert_positions();
+  const int3 &tri = corner_tris[index];
+  const int3 verts(corner_verts[tri[0]], corner_verts[tri[1]], corner_verts[tri[2]]);
+  const float3 v0 = positions[verts[0]];
+  const float3 v1 = positions[verts[1]];
+  const float3 v2 = positions[verts[2]];
+
+  float nearest[3];
+  closest_on_tri_to_point_v3(nearest,
+                             reinterpret_cast<const float *>(&query.grain_position),
+                             reinterpret_cast<const float *>(&v0),
+                             reinterpret_cast<const float *>(&v1),
+                             reinterpret_cast<const float *>(&v2));
+  const float3 q_face(nearest[0], nearest[1], nearest[2]);
+  const float min_distance = query.grain_radius + query.solid_radius + query.grain_thickness;
+  const float3 offset = query.grain_position - q_face;
+  const float distance = math::length(offset);
+  if (!(distance < min_distance)) {
+    return;
+  }
+  float3 normal;
+  if (distance > 1e-7f) {
+    normal = offset / distance;
+  }
+  else {
+    /* The grain is right on the surface: push it along the face normal. */
+    normal = math::normalize(math::cross(v1 - v0, v2 - v0));
+    if (!(math::length_squared(normal) > 1e-12f)) {
+      return;
+    }
+  }
+
+  GrainFaceContact contact;
+  contact.grain = query.grain;
+  contact.triangle = int3(query.surface_point_start + verts[0],
+                          query.surface_point_start + verts[1],
+                          query.surface_point_start + verts[2]);
+  contact.normal = normal;
+  contact.face_weights = hair_triangle_weights(v0, v1, v2, q_face);
+  contact.min_distance = min_distance;
+  contact.compliance = math::square(query.grain_softness);
+  contact.friction = math::sqrt(std::max(0.0f, query.grain_friction) *
+                                std::max(0.0f, query.solid_friction));
+  query.out->append(contact);
+}
+
 /**
  * The point to point contacts of the simulated solids with themselves (see
  * #xpbd::PointContactConstraintSet).
@@ -1138,6 +1338,14 @@ struct SelfContacts {
    * modeled a millimeter apart (a stack of cloth layers).
    */
   Array<int> island_ids;
+  /**
+   * Glue island of every point, or -1 when the point is not glued. Points of one glue island are
+   * skipped by the contact pass while the island disables the collision (the `Disable Collision`
+   * switch of `Puncliga Glue`): a glued assembly behaves like one body, so the contacts between its
+   * pieces must not fight the glue.
+   */
+  Vector<int> glue_island_ids;
+  Vector<int> glue_island_no_collide;
   xpbd::ConstraintColoring coloring;
   std::optional<xpbd::PointContactConstraintSet> constraint_set;
 
@@ -1215,6 +1423,91 @@ struct GrainContacts {
   bool is_empty() const
   {
     return point_geo.is_empty();
+  }
+};
+
+/**
+ * Contacts between the granular particles and the other simulated solids (cloth, soft bodies,
+ * shape matched rigid pieces).
+ *
+ * Both sides are point based, so one #xpbd::GrainContactConstraintSet covers every grain/solid pair
+ * of the world, including the friction that lets sand pile up on a cloth instead of sliding off.
+ * Pairs between two grains are left to #GrainContacts (which owns the clumps and the restitution),
+ * pairs between two solid points to #SelfContacts, so no contact is solved twice.
+ */
+struct GrainSolidContacts {
+  /** All participating points in one index space: the grains first, then the solid points. */
+  Vector<int> point_geo;
+  Vector<int> point_local;
+  Vector<float> point_radius;
+  Vector<float> point_thickness;
+  Vector<float> point_inv_mass;
+  Vector<float> point_friction;
+  /** Grain contact softness, zero for the solid points. */
+  Vector<float> point_softness;
+  /** Grain restitution, zero for the solid points. */
+  Vector<float> point_restitution;
+  /** Whether the point is a granular particle (the other side is the solid). */
+  Vector<uint8_t> point_is_grain;
+
+  /** Per geometry range in the point space, to refresh the positions every substep. */
+  Vector<int> geometry_data_key;
+  Vector<int> geometry_start;
+  Vector<int> geometry_size;
+  Array<float3> positions;
+
+  Vector<int> affected_geo_indices;
+
+  Array<int2> point_pairs;
+  Array<float> min_distances;
+  Array<float> compliances;
+  Array<float> frictions;
+  Array<float> lambdas;
+  xpbd::ConstraintColoring coloring;
+  std::optional<xpbd::GrainContactConstraintSet> constraint_set;
+
+  bool is_empty() const
+  {
+    return point_geo.is_empty();
+  }
+};
+
+/**
+ * Contacts between the granular particles and the *triangles* of the cloth and soft bodies.
+ *
+ * The grain/solid point contacts above only see the vertices of a solid, so a coarse cloth is a net
+ * that the grains fall through. This pass queries the triangle BVH instead and keeps every grain
+ * `radius + triangle radius` away from the surface, which works at any mesh resolution. Both sides
+ * move, and the Coulomb friction of the pair is included.
+ */
+struct GrainFaceContacts {
+  /** Global points: the grains first, then the vertices of every participating surface. */
+  Vector<int> point_geo;
+  Vector<int> point_local;
+  Vector<float> point_inv_mass;
+  /** Global point index of every grain and its contact parameters. */
+  Vector<int> grain_points;
+  Vector<float> grain_radii;
+  Vector<float> grain_thickness;
+  Vector<float> grain_friction;
+  Vector<float> grain_softness;
+
+  Vector<int> affected_geo_indices;
+
+  Array<int> contact_offsets;
+  Vector<int> contact_points;
+  Vector<float3> contact_normals;
+  Vector<float3> contact_face_weights;
+  Vector<float> contact_min_distances;
+  Vector<float> contact_compliances;
+  Vector<float> contact_frictions;
+  Array<float> contact_lambdas;
+  xpbd::ConstraintColoring coloring;
+  std::optional<xpbd::PointFaceContactConstraintSet> constraint_set;
+
+  bool is_empty() const
+  {
+    return grain_points.is_empty();
   }
 };
 
@@ -1742,10 +2035,14 @@ class XpbdSolverStep {
   bool hair_solid_active_ = false;
   std::unique_ptr<ResourceScope> hair_solid_memory_;
 
-  /** Compliant guide/child attachments (two way). */
+  /** Compliant guide/child attachments (two way or one way, see `Init Puncliga Data > Hair`). */
   GuideTetherContacts guide_tether_contacts_;
   bool guide_tether_active_ = false;
-  std::unique_ptr<ResourceScope> guide_tether_memory_;
+
+  /** Compliant point to point attachments between the simulated geometries ("glue"). */
+  GlueBonds glue_bonds_;
+  bool glue_active_ = false;
+  std::unique_ptr<ResourceScope> glue_memory_;
 
   /** Granular particles and their contacts/clumps. */
   GrainContacts grain_contacts_;
@@ -1753,6 +2050,22 @@ class XpbdSolverStep {
   bool grain_clump_break_checked_ = false;
   std::unique_ptr<ResourceScope> grain_contact_memory_;
   std::unique_ptr<ResourceScope> grain_clump_memory_;
+
+  /** Contacts between the granular particles and the cloth/soft body/rigid solids. */
+  GrainSolidContacts grain_solid_contacts_;
+  bool grain_solid_active_ = false;
+  std::unique_ptr<ResourceScope> grain_solid_memory_;
+
+  /** Contacts between the granular particles and the triangles of the cloth/soft bodies. */
+  GrainFaceContacts grain_face_contacts_;
+  bool grain_face_active_ = false;
+  std::unique_ptr<ResourceScope> grain_face_memory_;
+  /** Topology copies of the surfaces, with their BVH refreshed every substep. */
+  Vector<CoupledSurface> grain_face_surfaces_;
+  Vector<float> grain_face_surface_max_radius;
+  Vector<float> grain_face_surface_friction;
+  /** First global point index of each surface (its vertices in the contact point space). */
+  Vector<int> grain_face_surface_point_start_;
 
   /** Point to point contacts of the solids with themselves (empty when disabled). */
   SelfContacts self_contacts_;
@@ -1867,10 +2180,20 @@ class XpbdSolverStep {
      * pin constraints above marked them. */
     this->prepare_shape_matching();
 
+    /* Glue needs the islands of the solids (topology *and* shape matching groups) and has to run
+     * before the self contacts, which skip the contacts inside one glued assembly. */
+    this->prepare_glue_bonds();
+
+    /* The pin weights and the animated pin targets (used by the blend that makes a piece partly
+     * follow its animation). Needs the pin constraint bundles, gathered above. */
+    this->prepare_pin_blends();
+
     this->prepare_fluid_boundaries();
     this->prepare_coupled_surfaces();
     this->prepare_self_contacts();
     this->prepare_grain_contacts();
+    this->prepare_grain_solid_contacts();
+    this->prepare_grain_face_contacts();
     this->prepare_hair_contacts();
     this->prepare_hair_solid_contacts();
     this->prepare_guide_tethers();
@@ -1922,11 +2245,13 @@ class XpbdSolverStep {
     }
     this->report_fluid_density_warnings();
     this->write_back_grain_state();
+    this->write_back_glue_state();
     this->write_back__pin_positions();
     this->write_back__rod_stretch_shear();
 
     this->free_coupled_surfaces();
     this->free_hair_solid_surfaces();
+    this->free_grain_face_surfaces();
 
     this->finish_common_attribute_writers();
     this->write_back_geometries_to_world();
@@ -4718,9 +5043,16 @@ class XpbdSolverStep {
           mark = std::chrono::steady_clock::now();
           this->simulate__gather_dynamic_constraints__chunk(substep, chunk_i, solver_refs_i);
           this->simulate__reset_forces__chunk(chunk_i);
-          /* The multiplier of every constraint is reset once per substep, including the sets that
-           * are shared by all chunks (a volume or cross edge constraint is not tied to a chunk). */
-          this->simulate__reset_forces();
+          /* Only the constraints of this chunk are reset here. This loop runs once per chunk *in
+           * parallel*, so `simulate__reset_forces()` (which resets every chunk and every
+           * world-spanning set) must not be called from it: it zeroed the multipliers of the other
+           * chunks while they were replacing their own contact arrays in
+           * `simulate__gather_dynamic_constraints__chunk` (that function moves a freshly built
+           * `ExternalFaceContacts` into the chunk), which freed a vector another thread was still
+           * writing to (heap corruption with hair + a mesh collider). Every world-spanning set
+           * (self contacts, grain contacts, hair self/solid contacts, guide tethers, glue bonds, the
+           * geometry level volume/edge sets) makes `support_chunk_simulation()` take the whole-world
+           * substep loop below instead, which resets them once per substep from a single thread. */
           if (prof) {
             prof_constraints_ += since(mark);
             mark = std::chrono::steady_clock::now();
@@ -4742,6 +5074,9 @@ class XpbdSolverStep {
             mark = std::chrono::steady_clock::now();
           }
 
+          /* The pin blend goes after the iterations and before the velocity update: the velocity of
+           * a partly animated point then contains the motion of the animation. */
+          this->simulate__blend_pins__chunk(chunk_i, solver_refs_i);
           this->simulate__update_velocities__chunk(chunk_i, solver_refs_i);
           this->simulate__velocity_solve__chunk(
               chunk_i, solver_refs_i, substep_i + 1 == substeps_);
@@ -4793,12 +5128,60 @@ class XpbdSolverStep {
           prof_coupled_ += since(mark);
           mark = std::chrono::steady_clock::now();
         }
-        this->simulate__update_self_contacts(solver_refs_i);
-        this->simulate__update_grain_contacts(solver_refs_i);
-        this->simulate__update_hair_contacts(solver_refs_i);
-        this->simulate__update_hair_solid_contacts(solver_refs_i);
-        this->simulate__gather_dynamic_constraints(substep, solver_refs_i);
-        this->simulate__reset_forces();
+        if (std::getenv("XPBD_TETHER_TIMING") != nullptr) {
+      printf("TETHER_WORLD geometries=%d data_keys=%d\n",
+             int(geometries_.geometry_sets.size()),
+             int(geometries_.data_keys.size()));
+      for (const int data_key_i : geometries_.data_keys.index_range()) {
+        const DataKey &data_key = geometries_.data_keys[data_key_i];
+        const GeometryData &geo_data = *geometries_.data[data_key_i];
+        printf("  DATA %d path='%s' type=%d size=%d domain=%d curves=%d\n",
+               data_key_i,
+               geometries_.geometry_sets[data_key.geo_bundle_i].path.c_str(),
+               int(data_key.type),
+               geo_data.size,
+               int(geo_data.domain),
+               geo_data.curves != nullptr ? 1 : 0);
+      }
+      fflush(stdout);
+    }
+
+    if (std::getenv("XPBD_TETHER_TIMING") != nullptr) {
+          const auto t0 = std::chrono::steady_clock::now();
+          auto ms = [&]() {
+            return std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - t0)
+                .count();
+          };
+          this->simulate__update_self_contacts(solver_refs_i);
+          this->simulate__update_grain_contacts(solver_refs_i);
+          this->simulate__update_grain_solid_contacts(solver_refs_i);
+          this->simulate__update_grain_face_contacts(solver_refs_i);
+          printf("TETHER_TIMING solid=%.1f ", ms());
+          this->simulate__update_hair_contacts(solver_refs_i);
+          this->simulate__update_hair_solid_contacts(solver_refs_i);
+          printf("hair=%.1f ", ms());
+          this->simulate__gather_dynamic_constraints(substep, solver_refs_i);
+          printf("gather=%.1f ", ms());
+          this->simulate__reset_forces();
+          printf("reset=%.1f hair_contacts=%d hair_solid=%d tethers=%d groups=%d\n",
+                 ms(),
+                 hair_contacts_active_ ? 1 : 0,
+                 hair_solid_active_ ? 1 : 0,
+                 int(guide_tether_contacts_.point_pairs.size()),
+                 int(guide_tether_contacts_.group_guides.size()));
+          fflush(stdout);
+        }
+        else {
+          this->simulate__update_self_contacts(solver_refs_i);
+          this->simulate__update_grain_contacts(solver_refs_i);
+          this->simulate__update_grain_solid_contacts(solver_refs_i);
+          this->simulate__update_grain_face_contacts(solver_refs_i);
+          this->simulate__update_hair_contacts(solver_refs_i);
+          this->simulate__update_hair_solid_contacts(solver_refs_i);
+          this->simulate__gather_dynamic_constraints(substep, solver_refs_i);
+          this->simulate__reset_forces();
+        }
         /* A fluid that runs on the device owns its whole substep (grid, predict, the density
          * iterations and the velocity layer), so it is advanced here: after the host gathered the
          * constraints of the other chunks (the gather skips device fluids) and reset their
@@ -4818,11 +5201,14 @@ class XpbdSolverStep {
           prof_iterations_ += since(mark);
           mark = std::chrono::steady_clock::now();
         }
+        /* See `simulate__blend_pins__chunk`: after the iterations, before the velocities. */
+        this->simulate__blend_pins(solver_refs_i);
         this->parallel_for_each_chunk(16, [&](const int chunk_i) {
           this->simulate__update_velocities__chunk(chunk_i, solver_refs_i);
         });
         this->simulate__velocity_solve(solver_refs_i, substep_i + 1 == substeps_);
         this->simulate__grain_velocity_solve(solver_refs_i);
+        this->simulate__grain_solid_velocity_solve(solver_refs_i);
         if (prof) {
           prof_velocity_ += since(mark);
           mark = std::chrono::steady_clock::now();
@@ -4853,6 +5239,14 @@ class XpbdSolverStep {
     if (grain_contacts_active_) {
       return false;
     }
+    /* The grain/solid contacts span different material geometries too. */
+    if (grain_solid_active_) {
+      return false;
+    }
+    /* Point/triangle contacts between the grains and the cloth/soft bodies. */
+    if (grain_face_active_) {
+      return false;
+    }
     /* The hair contacts also span all curve geometries, so they need the whole world loop. */
     if (hair_contacts_active_ || hair_self_collision_) {
       return false;
@@ -4863,6 +5257,11 @@ class XpbdSolverStep {
     }
     /* The guide tethers attach child curves to guide curves, also across data keys. */
     if (guide_tether_active_) {
+      return false;
+    }
+    /* Glue bonds connect points of different geometries (or of different pieces of one geometry),
+     * so they need the substep loop that owns the whole world. */
+    if (glue_active_) {
       return false;
     }
     for (const int data_key_i : geometries_.data_keys.index_range()) {
@@ -5937,8 +6336,8 @@ class XpbdSolverStep {
       }
       const DataKey &data_key = geometries_.data_keys[data_key_i];
       const GeometrySet &geometry = geometries_.geometry_sets[data_key.geo_bundle_i].geometry;
-      const Mesh *mesh = geometry.get_mesh();
-      if (mesh == nullptr || mesh->corner_tris().is_empty() || mesh->verts_num != geo_data.size) {
+      const Span<float3> solid_positions = geometry_component_positions(geometry, data_key.type);
+      if (solid_positions.size() != geo_data.size) {
         continue;
       }
       solid_geometry_ids.append(data_key_i);
@@ -6020,6 +6419,12 @@ class XpbdSolverStep {
       GeometrySetData &geo_set_data = geometries_.geometry_sets[data_key.geo_bundle_i];
       GeometrySet &geometry = geo_set_data.geometry;
       const Mesh *mesh = geometry.get_mesh();
+      const Span<float3> solid_positions = geometry_component_positions(geometry, data_key.type);
+      if (solid_positions.size() != geo_data.size) {
+        continue;
+      }
+      const bool use_triangles = mesh != nullptr && mesh->verts_num == geo_data.size &&
+                                 !mesh->corner_tris().is_empty();
 
       this->ensure_radius_loaded(data_key_i, 0.01f);
       const VArraySpan<float> radii = geo_data.radii;
@@ -6028,35 +6433,48 @@ class XpbdSolverStep {
         max_radius = std::max(max_radius, radius);
       }
 
-      hair_solid_surfaces_.append({});
-      CoupledSurface &surface = hair_solid_surfaces_.last();
-      surface.geometry_i = data_key_i;
-      surface.mesh = BKE_mesh_copy_for_eval(*mesh);
-      surface.prev_positions.reinitialize(mesh->verts_num);
-      surface.prev_positions.as_mutable_span().copy_from(mesh->vert_positions());
-      hair_solid_surface_max_radius.append(max_radius);
-      hair_solid_surface_point_start_.append(contacts.point_geo.size());
+      if (use_triangles) {
+        hair_solid_surfaces_.append({});
+        CoupledSurface &surface = hair_solid_surfaces_.last();
+        surface.geometry_i = data_key_i;
+        surface.mesh = BKE_mesh_copy_for_eval(*mesh);
+        surface.prev_positions.reinitialize(mesh->verts_num);
+        surface.prev_positions.as_mutable_span().copy_from(mesh->vert_positions());
+        hair_solid_surface_max_radius.append(max_radius);
+        hair_solid_surface_point_start_.append(contacts.point_geo.size());
+      }
 
       const int start = contacts.point_geo.size();
-      for (const int vertex_i : IndexRange(mesh->verts_num)) {
+      for (const int vertex_i : IndexRange(geo_data.size)) {
         contacts.point_geo.append(data_key_i);
         contacts.point_local.append(vertex_i);
         contacts.point_inv_mass.append(geo_data.is_hard_pinned[vertex_i] ?
                                            0.0f :
                                            geo_data.inv_masses[vertex_i]);
       }
-      const Span<int3> corner_tris = mesh->corner_tris();
-      const Span<int> corner_verts = mesh->corner_verts();
-      for (const int3 &tri : corner_tris) {
-        contacts.triangle_points.append(
-            int3(start + corner_verts[tri[0]],
-                 start + corner_verts[tri[1]],
-                 start + corner_verts[tri[2]]));
+      if (use_triangles) {
+        const Span<int3> corner_tris = mesh->corner_tris();
+        const Span<int> corner_verts = mesh->corner_verts();
+        for (const int3 &tri : corner_tris) {
+          contacts.triangle_points.append(
+              int3(start + corner_verts[tri[0]],
+                   start + corner_verts[tri[1]],
+                   start + corner_verts[tri[2]]));
+        }
+      }
+      else {
+        /* A solid without faces (granular particles, sphere packed rigid pieces, a point cloud) is
+         * contacted as one sphere per point. */
+        for (const int point_i : IndexRange(geo_data.size)) {
+          contacts.sphere_points.append(start + point_i);
+          contacts.sphere_radii.append(radii[point_i]);
+          contacts.sphere_thickness.append(0.0f);
+        }
       }
       affected_geo_indices.append(data_key_i);
     }
 
-    if (contacts.triangle_points.is_empty()) {
+    if (contacts.triangle_points.is_empty() && contacts.sphere_points.is_empty()) {
       contacts = {};
       this->free_hair_solid_surfaces();
       return;
@@ -6116,6 +6534,644 @@ class XpbdSolverStep {
           data_key_i, "puncliga_rest_position", AttrDomain::Point);
     }
     return rest_positions;
+  }
+
+  /**
+   * Glue island of a point of the world, or -1 when it is not part of a glued assembly.
+   * Used by the self contacts to skip the contacts between the points of one assembly.
+   */
+  int glue_island_of_point(const int data_key_i, const int point_i) const
+  {
+    if (!glue_active_) {
+      return -1;
+    }
+    const int64_t key = (int64_t(data_key_i) << 32) | uint32_t(point_i);
+    const int *found = glue_bonds_.island_by_point.lookup_ptr(key);
+    return found ? *found : -1;
+  }
+
+  /**
+   * Builds the glue bonds of this frame from the attributes that the `Puncliga Glue` node writes.
+   *
+   * Runs after the shape matching groups are known (the points of one shape matched piece form one
+   * island) and before the self contacts (the glued assemblies are excluded from the contacts
+   * between their own points).
+   */
+  void prepare_glue_bonds()
+  {
+    GlueBonds &bonds = glue_bonds_;
+    bonds = {};
+    glue_active_ = false;
+    const bool glue_debug = std::getenv("XPBD_GLUE_DEBUG") != nullptr;
+    if (glue_debug) {
+      fprintf(stderr, "GLUE prepare: begin\n");
+    }
+
+    /** Concatenated current and rest positions, groups and per point parameters. */
+    Vector<int> groups;
+    Vector<int> caps;
+    Vector<int> repairs;
+    Vector<int> collides;
+    Vector<int> brokens;
+    Vector<float> glue_radii;
+    Vector<float> collision_radii;
+    Vector<float> compliances;
+    Vector<float> break_distances;
+    Vector<float> break_forces;
+    Vector<float3> rest_positions_all;
+    Vector<float3> current_positions_all;
+    /** Topological connections in the global index space, for the island computation. */
+    Vector<int2> topology_bonds;
+
+    struct PendingShapeGroup {
+      int64_t key;
+      int point_i;
+    };
+    Vector<PendingShapeGroup> shape_group_points;
+
+    for (const int data_key_i : geometries_.data_keys.index_range()) {
+      GeometryData &geo_data = *geometries_.data[data_key_i];
+      if (geo_data.domain != AttrDomain::Point) {
+        continue;
+      }
+      if (geo_data.size == 0 || geo_data.inv_masses.size() != geo_data.size) {
+        continue;
+      }
+      /* A fluid has no rest pose and its points overlap by design: it is held together by the
+       * density constraint, not by glue. */
+      if (geo_data.fluid_constraint_i >= 0) {
+        continue;
+      }
+
+      const VArray<int> group_attr = *geo_data.attributes.lookup<int>(attribute_names::glue_group,
+                                                                    AttrDomain::Point);
+      if (!group_attr) {
+        continue;
+      }
+      bool has_group = false;
+      for (const int point_i : IndexRange(geo_data.size)) {
+        if (group_attr[point_i] >= 0) {
+          has_group = true;
+          break;
+        }
+      }
+      if (!has_group) {
+        continue;
+      }
+
+      const DataKey &data_key = geometries_.data_keys[data_key_i];
+      GeometrySetData &geo_set_data = geometries_.geometry_sets[data_key.geo_bundle_i];
+      GeometrySet &geometry = geo_set_data.geometry;
+      if (!geometry.has(data_key.type)) {
+        continue;
+      }
+
+      const VArray<float3> rest_attr = this->lookup_rest_positions(data_key_i);
+      const VArraySpan<float3> rest_positions = rest_attr;
+      if (rest_positions.size() != geo_data.size) {
+        this->report(NodeWarningType::Warning,
+                     fmt::format("Glue: \"{}\" has a glue group but no `rest_position` attribute, "
+                                 "so it cannot be glued (the `Init Puncliga Data` node writes it "
+                                 "for every solid type)",
+                                 geo_set_data.path));
+        continue;
+      }
+      const Span<float3> positions = geometry_component_positions(geometry, data_key.type);
+      if (positions.size() != geo_data.size) {
+        continue;
+      }
+
+      Array<float> radius_param;
+      this->materialize_float_param(data_key_i,
+                                    attribute_names::glue_radius,
+                                    0.0f,
+                                    0.0f,
+                                    1.0e9f,
+                                    radius_param);
+      Array<float> compliance_param;
+      this->materialize_float_param(data_key_i,
+                                    attribute_names::glue_compliance,
+                                    0.0f,
+                                    0.0f,
+                                    1.0e9f,
+                                    compliance_param);
+      Array<float> break_distance_param;
+      this->materialize_float_param(data_key_i,
+                                    attribute_names::glue_break_distance,
+                                    0.0f,
+                                    0.0f,
+                                    1.0e9f,
+                                    break_distance_param);
+      Array<float> break_force_param;
+      this->materialize_float_param(data_key_i,
+                                    attribute_names::glue_break_force,
+                                    0.0f,
+                                    0.0f,
+                                    1.0e12f,
+                                    break_force_param);
+      Array<bool> repair_param;
+      this->materialize_bool_param(
+          data_key_i, attribute_names::glue_repair, false, repair_param);
+      Array<bool> collide_param;
+      this->materialize_bool_param(
+          data_key_i, attribute_names::glue_collide, true, collide_param);
+      Array<int> cap_param(geo_data.size);
+      {
+        const VArray<int> cap_attr = *geo_data.attributes.lookup<int>(
+            attribute_names::glue_max_bonds, AttrDomain::Point);
+        if (cap_attr) {
+          cap_attr.materialize(cap_param);
+        }
+        else {
+          cap_param.fill(8);
+        }
+      }
+      Array<bool> broken_param;
+      {
+        const VArray<bool> broken_attr = *geo_data.attributes.lookup<bool>(
+            attribute_names::glue_broken, AttrDomain::Point);
+        if (broken_attr) {
+          broken_param.reinitialize(geo_data.size);
+          broken_attr.materialize(broken_param);
+        }
+        else {
+          broken_param.reinitialize(geo_data.size);
+          broken_param.fill(false);
+        }
+      }
+
+      this->ensure_radius_loaded(data_key_i);
+      const VArraySpan<float> radii = geo_data.radii;
+
+      const int start = bonds.point_geo.size();
+      const int size = geo_data.size;
+      bonds.geometry_data_key.append(data_key_i);
+      bonds.geometry_start.append(start);
+      bonds.geometry_size.append(size);
+      bonds.affected_geo_indices.append(data_key_i);
+
+      const Span<float> inv_masses = geo_data.inv_masses;
+      for (const int point_i : IndexRange(size)) {
+        bonds.point_geo.append(data_key_i);
+        bonds.point_local.append(point_i);
+        /* A pinned point is a boundary condition for the glue as well: it must not be dragged by
+         * the constraint, otherwise the pin and the glue undo each other every iteration. */
+        bonds.point_inv_mass.append(geo_data.is_hard_pinned[point_i] ? 0.0f :
+                                                                      inv_masses[point_i]);
+
+        const float radius = radii.size() == size ? radii[point_i] : 0.0f;
+        groups.append(group_attr[point_i]);
+        caps.append(math::clamp(cap_param[point_i], 1, 64));
+        repairs.append(repair_param[point_i] ? 1 : 0);
+        collides.append(collide_param[point_i] ? 1 : 0);
+        brokens.append(broken_param[point_i] ? 1 : 0);
+        glue_radii.append(radius_param[point_i]);
+        collision_radii.append(radius);
+        compliances.append(compliance_param[point_i]);
+        break_distances.append(break_distance_param[point_i]);
+        break_forces.append(break_force_param[point_i]);
+        rest_positions_all.append(rest_positions[point_i]);
+        current_positions_all.append(positions[point_i]);
+      }
+
+      if (data_key.type == GeometryComponent::Type::Mesh) {
+        const Mesh &mesh = *geometry.get_mesh();
+        for (const int2 &edge : mesh.edges()) {
+          topology_bonds.append({start + edge[0], start + edge[1]});
+        }
+        const OffsetIndices<int> faces = mesh.faces();
+        const Span<int> corner_verts = mesh.corner_verts();
+        for (const int face_i : IndexRange(faces.size())) {
+          const IndexRange face = faces[face_i];
+          if (face.size() < 3 || face.size() > 4) {
+            continue;
+          }
+          for (const int i : IndexRange(face.size())) {
+            for (const int j : IndexRange(i + 1, face.size() - i - 1)) {
+              topology_bonds.append({start + corner_verts[face[i]],
+                                     start + corner_verts[face[j]]});
+            }
+          }
+        }
+      }
+      else if (data_key.type == GeometryComponent::Type::Curve && geo_data.curves != nullptr) {
+        const bke::CurvesGeometry &curves = *geo_data.curves;
+        const VArray<bool> cyclic = curves.cyclic();
+        const OffsetIndices<int> points_by_curve = curves.points_by_curve();
+        for (const int curve_i : points_by_curve.index_range()) {
+          const IndexRange points = points_by_curve[curve_i];
+          for (const int i : IndexRange(points.size())) {
+            const int point_i0 = int(points[i]);
+            if (i + 1 < points.size()) {
+              topology_bonds.append({start + point_i0, start + int(points[i + 1])});
+            }
+            else if (cyclic[curve_i]) {
+              topology_bonds.append({start + point_i0, start + int(points[0])});
+            }
+          }
+        }
+      }
+
+      /* A sphere packed rigid piece has no topology, so its points would each be their own island
+       * and the piece would glue to itself. The shape matching group is the body there. */
+      if (geo_data.shape_group_ids.size() == size) {
+        Map<int, int> first_by_group;
+        for (const int point_i : IndexRange(size)) {
+          const int shape_group = geo_data.shape_group_ids[point_i];
+          if (shape_group < 0) {
+            continue;
+          }
+          if (const int *first = first_by_group.lookup_ptr(shape_group)) {
+            topology_bonds.append({*first, start + point_i});
+          }
+          else {
+            first_by_group.add_new(shape_group, start + point_i);
+          }
+        }
+      }
+    }
+
+    const int points_num = bonds.point_geo.size();
+    if (points_num < 2) {
+      bonds = {};
+      return;
+    }
+    if (glue_debug) {
+      fprintf(stderr, "GLUE prepare: geometries %d points %d topology %d\n",
+              int(bonds.geometry_data_key.size()), points_num, int(topology_bonds.size()));
+    }
+
+    /* Connected islands of the participating geometries: the points of one cloth, one soft body or
+     * one rigid piece belong together and never glue to each other. */
+    Array<int> island_ids(points_num);
+    for (const int point_i : IndexRange(points_num)) {
+      island_ids[point_i] = point_i;
+    }
+    const auto find_island = [&](int point_i) {
+      while (island_ids[point_i] != point_i) {
+        island_ids[point_i] = island_ids[island_ids[point_i]];
+        point_i = island_ids[point_i];
+      }
+      return point_i;
+    };
+    for (const int2 &bond : topology_bonds) {
+      const int root0 = find_island(bond[0]);
+      const int root1 = find_island(bond[1]);
+      if (root0 != root1) {
+        island_ids[root0] = root1;
+      }
+    }
+    for (const int point_i : IndexRange(points_num)) {
+      island_ids[point_i] = find_island(point_i);
+    }
+
+    float cell_size = 0.0f;
+    for (const int point_i : IndexRange(points_num)) {
+      cell_size = std::max(cell_size,
+                           std::max(glue_radii[point_i], 2.0f * collision_radii[point_i]));
+    }
+    if (!(cell_size > 0.0f)) {
+      this->report(NodeWarningType::Warning,
+                   "Glue: the participating points have neither a `radius` nor a glue radius, so "
+                   "nothing can be glued");
+      bonds = {};
+      return;
+    }
+
+    /** Distance under which two points of one group are glued: the explicit glue radius of either
+     * point, or the sum of their collision radii when no glue radius is set. */
+    const auto pair_probe = [&](const int point_i0, const int point_i1) {
+      return std::max(std::max(glue_radii[point_i0], glue_radii[point_i1]),
+                      collision_radii[point_i0] + collision_radii[point_i1]);
+    };
+
+    Array<int> counts(points_num, 0);
+    const float cell_sq = cell_size * cell_size;
+    const auto is_candidate = [&](const int point_i0, const int point_i1, const float r_sq) {
+      if (point_i1 <= point_i0) {
+        return false;
+      }
+      if (r_sq >= cell_sq) {
+        return false;
+      }
+      if (groups[point_i0] < 0 || groups[point_i0] != groups[point_i1]) {
+        return false;
+      }
+      if (island_ids[point_i0] == island_ids[point_i1]) {
+        return false;
+      }
+      const float probe = pair_probe(point_i0, point_i1);
+      if (r_sq >= probe * probe) {
+        return false;
+      }
+      if (brokens[point_i0] || brokens[point_i1]) {
+        /* A broken bond only comes back when both sides allow it and the pieces are back within
+         * the break distance, so `Repair` does not yank them together from far away. */
+        if (!(repairs[point_i0] && repairs[point_i1])) {
+          return false;
+        }
+        const float rejoin = std::max(
+            probe, std::max(break_distances[point_i0], break_distances[point_i1]));
+        const float3 error =
+            (current_positions_all[point_i1] - current_positions_all[point_i0]) -
+            (rest_positions_all[point_i1] - rest_positions_all[point_i0]);
+        if (math::length_squared(error) > rejoin * rejoin) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    xpbd::FluidParticleGrid grid;
+    grid.build(rest_positions_all.as_span(), cell_size);
+
+    threading::parallel_for(IndexRange(points_num), 1024, [&](const IndexRange range) {
+      for (const int point_i0 : range) {
+        int count = 0;
+        grid.foreach_neighbor(
+            point_i0,
+            rest_positions_all.as_span(),
+            [&](const int point_i1, const float3 &, const float r_sq) {
+              if (count >= caps[point_i0]) {
+                return;
+              }
+              count += is_candidate(point_i0, point_i1, r_sq) ? 1 : 0;
+            });
+        counts[point_i0] = count;
+      }
+    });
+
+    Array<int> offsets(points_num + 1);
+    int offset = 0;
+    for (const int point_i : IndexRange(points_num)) {
+      offsets[point_i] = offset;
+      offset += counts[point_i];
+    }
+    offsets[points_num] = offset;
+
+    constexpr int MAX_GLUE_BONDS = 1 << 20;
+    const int pairs_num = std::min(offset, MAX_GLUE_BONDS);
+    if (offset > MAX_GLUE_BONDS) {
+      this->report(NodeWarningType::Warning,
+                   fmt::format("Glue: {} bonds are more than the solver solves at once, using the "
+                               "first {} (raise the glue radius or lower `Max Bonds Per Point`)",
+                               offset,
+                               MAX_GLUE_BONDS));
+    }
+
+    bonds.point_pairs.reinitialize(pairs_num);
+    bonds.rest_lengths.reinitialize(pairs_num);
+    bonds.rest_directions.reinitialize(pairs_num);
+    bonds.compliances.reinitialize(pairs_num);
+    bonds.break_distances.reinitialize(pairs_num);
+    bonds.break_forces.reinitialize(pairs_num);
+
+    Array<int> cursors = offsets;
+    threading::parallel_for(IndexRange(points_num), 1024, [&](const IndexRange range) {
+      for (const int point_i0 : range) {
+        int cursor = cursors[point_i0];
+        int written = 0;
+        grid.foreach_neighbor(
+            point_i0,
+            rest_positions_all.as_span(),
+            [&](const int point_i1, const float3 &, const float r_sq) {
+              if (written >= caps[point_i0] || cursor >= pairs_num) {
+                return;
+              }
+              if (!is_candidate(point_i0, point_i1, r_sq)) {
+                return;
+              }
+              bonds.point_pairs[cursor] = int2(point_i0, point_i1);
+              /* The bond only keeps the two points at their rest *distance*: a world space offset
+               * would lock the orientation of the glued assembly (it could translate but never
+               * rotate). The direction is stored for the degenerate case of two coincident points
+               * that still have to be separated (`evaluate_glue`). */
+              const float3 rest_offset = rest_positions_all[point_i1] -
+                                         rest_positions_all[point_i0];
+              const float rest_length = math::length(rest_offset);
+              bonds.rest_lengths[cursor] = rest_length;
+              bonds.rest_directions[cursor] = rest_length > 1.0e-8f ?
+                                                 rest_offset / rest_length :
+                                                 float3(0.0f);
+              /* The weakest link decides: the softer compliance and the smaller break thresholds
+               * of the two points. */
+              bonds.compliances[cursor] = std::max(compliances[point_i0], compliances[point_i1]);
+              const float break_distance_a = break_distances[point_i0];
+              const float break_distance_b = break_distances[point_i1];
+              if (break_distance_a <= 0.0f || break_distance_b <= 0.0f) {
+                bonds.break_distances[cursor] =
+                    std::max(break_distance_a, break_distance_b);
+              }
+              else {
+                bonds.break_distances[cursor] = std::min(break_distance_a, break_distance_b);
+              }
+              const float break_force_a = break_forces[point_i0];
+              const float break_force_b = break_forces[point_i1];
+              if (break_force_a <= 0.0f || break_force_b <= 0.0f) {
+                bonds.break_forces[cursor] = std::max(break_force_a, break_force_b);
+              }
+              else {
+                bonds.break_forces[cursor] = std::min(break_force_a, break_force_b);
+              }
+              cursor++;
+              written++;
+            });
+        cursors[point_i0] = cursor;
+      }
+    });
+
+    if (bonds.point_pairs.is_empty()) {
+      bonds = {};
+      return;
+    }
+    if (glue_debug) {
+      fprintf(stderr, "GLUE prepare: pairs %d\n", int(bonds.point_pairs.size()));
+    }
+
+    /* The islands of the bond graph. The self contacts skip the contacts between the points of one
+     * glue island (a glued assembly behaves like one body there) unless the glue says otherwise. */
+    for (const int point_i : IndexRange(points_num)) {
+      island_ids[point_i] = point_i;
+    }
+    for (const int2 &pair : bonds.point_pairs) {
+      const int root0 = find_island(pair[0]);
+      const int root1 = find_island(pair[1]);
+      if (root0 != root1) {
+        island_ids[root0] = root1;
+      }
+    }
+    for (const int point_i : IndexRange(points_num)) {
+      island_ids[point_i] = find_island(point_i);
+    }
+
+    bonds.point_island.reinitialize(points_num);
+    bonds.point_island.fill(-1);
+    Map<int, int> island_map;
+    Vector<int> island_has_collide;
+    for (const int2 &pair : bonds.point_pairs) {
+      for (const int point_i : {pair[0], pair[1]}) {
+        const int root = island_ids[point_i];
+        int island_i;
+        if (const int *found = island_map.lookup_ptr(root)) {
+          island_i = *found;
+        }
+        else {
+          island_i = int(island_map.size());
+          island_map.add_new(root, island_i);
+          island_has_collide.append(0);
+        }
+        island_has_collide[island_i] = island_has_collide[island_i] || collides[point_i];
+        bonds.point_island[point_i] = island_i;
+        /* `Repair` put the bond back, so the point is no longer marked as broken. */
+        brokens[point_i] = 0;
+        const int64_t key = (int64_t(bonds.point_geo[point_i]) << 32) |
+                            uint32_t(bonds.point_local[point_i]);
+        bonds.island_by_point.add(key, island_i);
+      }
+    }
+    bonds.island_no_collide.reinitialize(island_has_collide.size());
+    for (const int island_i : island_has_collide.index_range()) {
+      bonds.island_no_collide[island_i] = island_has_collide[island_i] == 0;
+    }
+
+    bonds.point_broken.reinitialize(points_num);
+    for (const int point_i : IndexRange(points_num)) {
+      bonds.point_broken[point_i] = brokens[point_i] != 0;
+    }
+
+    bonds.enabled.reinitialize(bonds.point_pairs.size());
+    bonds.enabled.fill(true);
+    bonds.break_flags.reinitialize(bonds.point_pairs.size());
+    bonds.break_flags.fill(0);
+    bonds.lambdas.reinitialize(bonds.point_pairs.size());
+    bonds.lambdas.fill(0.0f);
+    bonds.any_break->store(false);
+
+    glue_memory_ = std::make_unique<ResourceScope>(size_t(1) << 16);
+    bonds.coloring = xpbd::color_constraints__binary(bonds.point_pairs.as_span(),
+                                                    glue_memory_->allocator());
+    bonds.constraint_set.emplace(bonds.affected_geo_indices,
+                                 bonds.point_pairs.as_span(),
+                                 bonds.rest_lengths.as_span(),
+                                 bonds.rest_directions.as_span(),
+                                 bonds.compliances.as_span(),
+                                 bonds.break_distances.as_span(),
+                                 bonds.break_forces.as_span(),
+                                 bonds.point_geo.as_span(),
+                                 bonds.point_local.as_span(),
+                                 bonds.point_inv_mass.as_span(),
+                                 substep_compliance_factor_,
+                                 error_scale_from_threshold(0.01f),
+                                 bonds.lambdas.as_mutable_span(),
+                                 bonds.enabled.as_mutable_span(),
+                                 bonds.break_flags.as_mutable_span(),
+                                 bonds.any_break.get());
+    glue_active_ = true;
+    if (glue_debug) {
+      fprintf(stderr, "GLUE prepare: done, islands %d\n",
+              int(bonds.island_no_collide.size()));
+    }
+  }
+
+  /**
+   * Gathers the pin weight and the animated target of every point, for the blend that makes a piece
+   * partly follow its animation instead of the simulation.
+   *
+   * Runs after the pin constraint bundles are gathered: when the asset added a `Pin Positions`
+   * constraint for the geometry, a weight of 1 is already enforced by that constraint (it keeps the
+   * point out of the contact solve as an infinite mass), so the blend leaves those points alone.
+   * Every other weight is a plain position blend towards the target, applied once per substep.
+   */
+  void prepare_pin_blends()
+  {
+    const float substeps = float(std::max(substeps_, 1));
+    for (const int data_key_i : geometries_.data_keys.index_range()) {
+      GeometryData &geo_data = *geometries_.data[data_key_i];
+      geo_data.pin_weights.reinitialize(0);
+      geo_data.pin_targets.reinitialize(0);
+      geo_data.pin_blend_active = false;
+      geo_data.pin_blend_skip_full = false;
+      if (geo_data.domain != AttrDomain::Point || geo_data.size == 0) {
+        continue;
+      }
+      const int size = geo_data.size;
+      const VArray<float> weight_attr = *geo_data.attributes.lookup<float>(
+          attribute_names::pin_weight, AttrDomain::Point);
+      const VArray<float3> target_attr = *geo_data.attributes.lookup<float3>(
+          attribute_names::pin_target, AttrDomain::Point);
+      if (!weight_attr || !target_attr || weight_attr.size() != size ||
+          target_attr.size() != size)
+      {
+        continue;
+      }
+
+      geo_data.pin_weights.reinitialize(size);
+      geo_data.pin_targets.reinitialize(size);
+      const bool has_pin_constraint = !geo_data.pin_position_constraints.is_empty();
+      bool any = false;
+      for (const int point_i : IndexRange(size)) {
+        const float weight = math::clamp(weight_attr[point_i], 0.0f, 1.0f);
+        float substep_weight = 0.0f;
+        if (weight >= 1.0f) {
+          substep_weight = 1.0f;
+        }
+        else if (weight > 0.0f) {
+          /* Close the same fraction of the gap over the whole frame, whatever the substep count.
+           * `1 - (1 - w)^(1/n)` applied `n` times gives exactly `w` for a static target. */
+          substep_weight = 1.0f - std::pow(1.0f - weight, 1.0f / substeps);
+        }
+        geo_data.pin_weights[point_i] = substep_weight;
+        geo_data.pin_targets[point_i] = target_attr[point_i];
+        /* A weight of 1 that a `Pin Positions` constraint already enforces needs no blend. */
+        any = any || (substep_weight > 0.0f && !(has_pin_constraint && weight >= 0.999f));
+      }
+      geo_data.pin_blend_active = any;
+      geo_data.pin_blend_skip_full = has_pin_constraint;
+    }
+  }
+
+  /**
+   * Blends the solved positions of one chunk towards their animated targets. Runs after the
+   * constraint iterations and before the velocity update, so the velocity of the blended points
+   * already contains the animation.
+   */
+  void simulate__blend_pins__chunk(const int chunk_i, const int solver_refs_i)
+  {
+    const GeometryDataChunk &chunk = geometries_.chunks[chunk_i];
+    GeometryData &geo_data = *geometries_.data[chunk.data_key_i];
+    if (!geo_data.pin_blend_active) {
+      return;
+    }
+    const IndexRange points_range = chunk.points_range;
+    const Span<float> weights = geo_data.pin_weights.as_span().slice(points_range);
+    const Span<float3> targets = geo_data.pin_targets.as_span().slice(points_range);
+    MutableSpan<float3> positions =
+        geometries_.solver_refs[solver_refs_i][chunk.data_key_i].positions.slice(points_range);
+    const bool skip_full = geo_data.pin_blend_skip_full;
+    threading::parallel_for(IndexRange(points_range.size()), 1024, [&](const IndexRange range) {
+      for (const int i : range) {
+        const float weight = weights[i];
+        if (!(weight > 0.0f)) {
+          continue;
+        }
+        if (skip_full && weight >= 0.999f) {
+          continue;
+        }
+        const float3 &target = targets[i];
+        if (!(std::isfinite(target.x) && std::isfinite(target.y) && std::isfinite(target.z))) {
+          continue;
+        }
+        positions[i] = math::interpolate(positions[i], target, weight);
+      }
+    });
+  }
+
+  /** The pin blend of all chunks (used by the path that owns the whole world). */
+  void simulate__blend_pins(const int solver_refs_i)
+  {
+    this->parallel_for_each_chunk(16, [&](const int chunk_i) {
+      this->simulate__blend_pins__chunk(chunk_i, solver_refs_i);
+    });
   }
 
   /**
@@ -6250,6 +7306,7 @@ class XpbdSolverStep {
         contacts.point_thickness.append(thickness_values[point_i]);
         const bool pinned = geo_data.is_hard_pinned[point_i] || rigid_pin[point_i];
         contacts.point_inv_mass.append(pinned ? 0.0f : inv_masses[point_i]);
+        contacts.glue_island_ids.append(this->glue_island_of_point(data_key_i, point_i));
         const int shape_group_i = geo_data.shape_group_ids.is_empty() ?
                                       -1 :
                                       geo_data.shape_group_ids[point_i];
@@ -6317,6 +7374,14 @@ class XpbdSolverStep {
     contacts.positions.reinitialize(points_num);
     contacts.rest_positions.reinitialize(points_num);
     contacts.rest_positions.as_mutable_span().copy_from(rest_positions_combined.as_span());
+    /* The glue islands of this frame, so the contact pairs can skip the contacts inside one glued
+     * assembly (see `SelfContacts::glue_island_ids`). */
+    contacts.glue_island_no_collide.clear();
+    if (glue_active_) {
+      for (const bool no_collide : glue_bonds_.island_no_collide) {
+        contacts.glue_island_no_collide.append(no_collide ? 1 : 0);
+      }
+    }
 
     /* Connected islands, so the rest distance filter only applies to points that the material
      * actually connects (see SelfContacts::island_ids). */
@@ -6607,6 +7672,302 @@ class XpbdSolverStep {
     }
 
     this->assign_grain_clumps();
+  }
+
+  /**
+   * Gathers the granular particles and the point based solids they share a world with (cloth, soft
+   * bodies, shape matched rigid pieces) into one contact space.
+   *
+   * The pairs are built every substep in #build_grain_solid_contact_pairs; this function only
+   * collects the points and their material parameters. Only the grain/solid pairs end up in the set:
+   * grain/grain is handled by #GrainContacts and solid/solid by #SelfContacts.
+   */
+  void prepare_grain_solid_contacts()
+  {
+    GrainSolidContacts &contacts = grain_solid_contacts_;
+    contacts = {};
+    grain_solid_active_ = false;
+
+    const auto append_geometry = [&](const int data_key_i,
+                                     const bool is_grain,
+                                     const float thickness_fallback,
+                                     const float softness_fallback,
+                                     const float restitution_fallback) {
+      GeometryData &geo_data = *geometries_.data[data_key_i];
+      if (geo_data.domain != AttrDomain::Point || geo_data.size == 0 ||
+          geo_data.inv_masses.size() != geo_data.size)
+      {
+        return;
+      }
+      const DataKey &data_key = geometries_.data_keys[data_key_i];
+      GeometrySet &geometry = geometries_.geometry_sets[data_key.geo_bundle_i].geometry;
+      const Span<float3> positions = geometry_component_positions(geometry, data_key.type);
+      if (positions.size() != geo_data.size) {
+        return;
+      }
+
+      this->ensure_radius_loaded(data_key_i);
+      this->ensure_friction_loaded(data_key_i);
+      const VArraySpan<float> radii = geo_data.radii;
+      const VArraySpan<float> frictions = geo_data.static_frictions;
+      Array<float> thickness;
+      this->materialize_float_param(
+          data_key_i, attribute_names::contact_thickness, thickness_fallback, 0.0f, 1.0e9f, thickness);
+      Array<float> softness;
+      this->materialize_float_param(
+          data_key_i, attribute_names::grain_softness, softness_fallback, 0.0f, 1.0f, softness);
+      Array<float> restitution;
+      this->materialize_float_param(data_key_i,
+                                    attribute_names::grain_restitution,
+                                    restitution_fallback,
+                                    0.0f,
+                                    1.0f,
+                                    restitution);
+
+      /* A pinned point is a boundary condition for the contacts: a rigid pin is an infinite mass,
+       * otherwise the contact correction is undone every iteration (see `prepare_self_contacts`). */
+      Array<bool> rigid_pin(geo_data.size, false);
+      for (const PinPositionConstraintUsage &usage : geo_data.pin_position_constraints) {
+        for (const int pin_i : usage.points.index_range()) {
+          const int point_i = usage.points[pin_i];
+          if (!IndexRange(geo_data.size).contains(point_i)) {
+            continue;
+          }
+          const float compliance_term = usage.compliances[pin_i] * substep_compliance_factor_;
+          if (compliance_term < 0.01f * geo_data.inv_masses[point_i]) {
+            rigid_pin[point_i] = true;
+          }
+        }
+      }
+
+      const int start = contacts.point_geo.size();
+      contacts.geometry_data_key.append(data_key_i);
+      contacts.geometry_start.append(start);
+      contacts.geometry_size.append(geo_data.size);
+      contacts.affected_geo_indices.append(data_key_i);
+      for (const int point_i : IndexRange(geo_data.size)) {
+        contacts.point_geo.append(data_key_i);
+        contacts.point_local.append(point_i);
+        contacts.point_radius.append(radii[point_i]);
+        contacts.point_thickness.append(thickness[point_i]);
+        const bool pinned = geo_data.is_hard_pinned[point_i] || rigid_pin[point_i];
+        contacts.point_inv_mass.append(pinned ? 0.0f : geo_data.inv_masses[point_i]);
+        contacts.point_friction.append(frictions[point_i]);
+        contacts.point_softness.append(is_grain ? softness[point_i] : 0.0f);
+        contacts.point_restitution.append(is_grain ? restitution[point_i] : 0.0f);
+        contacts.point_is_grain.append(is_grain ? 1 : 0);
+      }
+    };
+
+    for (const int data_key_i : geometries_.data_keys.index_range()) {
+      const GeometryData &geo_data = *geometries_.data[data_key_i];
+      if (geo_data.grain_constraint_i < 0) {
+        continue;
+      }
+      const GrainConstraint &grain = constraints_.grain_constraints[geo_data.grain_constraint_i];
+      append_geometry(
+          data_key_i, true, grain.contact_thickness, grain.softness, grain.restitution);
+    }
+    if (contacts.point_geo.is_empty()) {
+      return;
+    }
+
+    for (const int data_key_i : geometries_.data_keys.index_range()) {
+      const GeometryData &geo_data = *geometries_.data[data_key_i];
+      if (geo_data.grain_constraint_i >= 0 || geo_data.fluid_constraint_i >= 0 ||
+          geo_data.curves != nullptr || geo_data.domain != AttrDomain::Point)
+      {
+        continue;
+      }
+      const DataKey &data_key = geometries_.data_keys[data_key_i];
+      const Mesh *mesh = geometries_.geometry_sets[data_key.geo_bundle_i].geometry.get_mesh();
+      /* Meshes with faces are handled by the triangle pass below, which does not depend on the
+       * resolution of the cloth. Only the point based solids (grain, sphere packed rigid pieces,
+       * loose point clouds) belong here. */
+      if (mesh != nullptr && mesh->verts_num == geo_data.size &&
+          !mesh->corner_tris().is_empty())
+      {
+        continue;
+      }
+      append_geometry(data_key_i, false, contact_thickness_, 0.0f, 0.0f);
+    }
+    int grain_points_num = 0;
+    for (const uint8_t is_grain : contacts.point_is_grain) {
+      grain_points_num += is_grain ? 1 : 0;
+    }
+    if (grain_points_num == contacts.point_is_grain.size()) {
+      /* Only grains, no solid to couple them with. */
+      contacts = {};
+      return;
+    }
+
+    grain_solid_active_ = true;
+    const int points_num = contacts.point_geo.size();
+    contacts.positions.reinitialize(points_num);
+    for (const int i : IndexRange(contacts.geometry_data_key.size())) {
+      const int data_key_i = contacts.geometry_data_key[i];
+      GeometryData &geo_data = *geometries_.data[data_key_i];
+      const IndexRange slice(contacts.geometry_start[i], contacts.geometry_size[i]);
+      contacts.positions.as_mutable_span().slice(slice).copy_from(geo_data.position_attr.span);
+
+      /* Repair points that a joined loose mesh may leave uninitialized, like the grain pass does. */
+      const VArray<float3> rest_attr = this->lookup_rest_positions(data_key_i);
+      for (const int local_i : IndexRange(slice.size())) {
+        const int global_i = slice[local_i];
+        float3 &position = contacts.positions[global_i];
+        if (std::isfinite(position.x) && std::isfinite(position.y) &&
+            std::isfinite(position.z))
+        {
+          continue;
+        }
+        float3 fallback(0.0f);
+        if (rest_attr && rest_attr.size() == geo_data.size) {
+          fallback = rest_attr[local_i];
+        }
+        if (!(std::isfinite(fallback.x) && std::isfinite(fallback.y) &&
+              std::isfinite(fallback.z)))
+        {
+          fallback = float3(0.0f);
+        }
+        position = fallback;
+        geo_data.position_attr.span[local_i] = fallback;
+      }
+    }
+  }
+
+  /**
+   * Gathers the granular particles and the triangle meshes (cloth, soft bodies) for the point/triangle
+   * contacts. The meshes are copied once, only their positions and BVH are refreshed every substep.
+   */
+  void prepare_grain_face_contacts()
+  {
+    GrainFaceContacts &contacts = grain_face_contacts_;
+    contacts = {};
+    grain_face_active_ = false;
+    this->free_grain_face_surfaces();
+
+    Vector<int> grain_geometry_ids;
+    for (const int data_key_i : geometries_.data_keys.index_range()) {
+      const GeometryData &geo_data = *geometries_.data[data_key_i];
+      if (geo_data.grain_constraint_i < 0 || geo_data.domain != AttrDomain::Point ||
+          geo_data.size == 0 || geo_data.inv_masses.size() != geo_data.size)
+      {
+        continue;
+      }
+      grain_geometry_ids.append(data_key_i);
+    }
+    if (grain_geometry_ids.is_empty()) {
+      return;
+    }
+
+    Vector<int> surface_geometry_ids;
+    for (const int data_key_i : geometries_.data_keys.index_range()) {
+      const GeometryData &geo_data = *geometries_.data[data_key_i];
+      if (geo_data.grain_constraint_i >= 0 || geo_data.fluid_constraint_i >= 0 ||
+          geo_data.curves != nullptr || geo_data.domain != AttrDomain::Point)
+      {
+        continue;
+      }
+      const DataKey &data_key = geometries_.data_keys[data_key_i];
+      const Mesh *mesh = geometries_.geometry_sets[data_key.geo_bundle_i].geometry.get_mesh();
+      if (mesh == nullptr || mesh->verts_num != geo_data.size || mesh->corner_tris().is_empty()) {
+        continue;
+      }
+      surface_geometry_ids.append(data_key_i);
+    }
+    if (surface_geometry_ids.is_empty()) {
+      return;
+    }
+
+    Vector<int> affected_geo_indices;
+    for (const int data_key_i : grain_geometry_ids) {
+      GeometryData &geo_data = *geometries_.data[data_key_i];
+      const GrainConstraint &grain = constraints_.grain_constraints[geo_data.grain_constraint_i];
+      this->ensure_radius_loaded(data_key_i);
+      this->ensure_friction_loaded(data_key_i);
+      const VArraySpan<float> radii = geo_data.radii;
+      const VArraySpan<float> frictions = geo_data.static_frictions;
+      Array<float> thickness;
+      this->materialize_float_param(
+          data_key_i, attribute_names::contact_thickness, grain.contact_thickness, 0.0f, 1.0e9f, thickness);
+      Array<float> softness;
+      this->materialize_float_param(
+          data_key_i, attribute_names::grain_softness, grain.softness, 0.0f, 1.0f, softness);
+      for (const int point_i : IndexRange(geo_data.size)) {
+        const int global_i = contacts.point_geo.size();
+        contacts.point_geo.append(data_key_i);
+        contacts.point_local.append(point_i);
+        contacts.point_inv_mass.append(geo_data.is_hard_pinned[point_i] ?
+                                           0.0f :
+                                           geo_data.inv_masses[point_i]);
+        contacts.grain_points.append(global_i);
+        contacts.grain_radii.append(radii[point_i]);
+        contacts.grain_thickness.append(thickness[point_i]);
+        contacts.grain_friction.append(frictions[point_i]);
+        contacts.grain_softness.append(softness[point_i]);
+      }
+      affected_geo_indices.append(data_key_i);
+    }
+
+    for (const int data_key_i : surface_geometry_ids) {
+      GeometryData &geo_data = *geometries_.data[data_key_i];
+      const DataKey &data_key = geometries_.data_keys[data_key_i];
+      const Mesh *mesh = geometries_.geometry_sets[data_key.geo_bundle_i].geometry.get_mesh();
+      this->ensure_radius_loaded(data_key_i, 0.01f);
+      this->ensure_friction_loaded(data_key_i);
+      const VArraySpan<float> radii = geo_data.radii;
+      float max_radius = 0.0f;
+      for (const float radius : radii) {
+        max_radius = std::max(max_radius, radius);
+      }
+      float max_friction = 0.0f;
+      const VArraySpan<float> frictions = geo_data.static_frictions;
+      for (const float friction : frictions) {
+        max_friction = std::max(max_friction, friction);
+      }
+      grain_face_surfaces_.append({});
+      CoupledSurface &surface = grain_face_surfaces_.last();
+      surface.geometry_i = data_key_i;
+      surface.mesh = BKE_mesh_copy_for_eval(*mesh);
+      surface.prev_positions.reinitialize(mesh->verts_num);
+      surface.prev_positions.as_mutable_span().copy_from(mesh->vert_positions());
+      grain_face_surface_max_radius.append(max_radius);
+      grain_face_surface_friction.append(max_friction);
+      grain_face_surface_point_start_.append(contacts.point_geo.size());
+
+      for (const int vertex_i : IndexRange(geo_data.size)) {
+        contacts.point_geo.append(data_key_i);
+        contacts.point_local.append(vertex_i);
+        contacts.point_inv_mass.append(geo_data.is_hard_pinned[vertex_i] ?
+                                           0.0f :
+                                           geo_data.inv_masses[vertex_i]);
+      }
+      affected_geo_indices.append(data_key_i);
+    }
+
+    VectorSet<int> unique_geo_indices;
+    for (const int data_key_i : affected_geo_indices) {
+      unique_geo_indices.add(data_key_i);
+    }
+    contacts.affected_geo_indices.reserve(unique_geo_indices.size());
+    for (const int data_key_i : unique_geo_indices) {
+      contacts.affected_geo_indices.append(data_key_i);
+    }
+    grain_face_active_ = true;
+  }
+
+  void free_grain_face_surfaces()
+  {
+    for (CoupledSurface &surface : grain_face_surfaces_) {
+      if (surface.mesh != nullptr) {
+        BKE_id_free(nullptr, surface.mesh);
+        surface.mesh = nullptr;
+      }
+    }
+    grain_face_surfaces_.clear();
+    grain_face_surface_max_radius.clear();
+    grain_face_surface_friction.clear();
+    grain_face_surface_point_start_.clear();
   }
 
   /** Builds the clumps of this frame from the current grain positions. */
@@ -6946,6 +8307,375 @@ class XpbdSolverStep {
     this->build_grain_contact_pairs();
   }
 
+  /** Rebuilds the grain/solid contact pairs at the current positions. */
+  void build_grain_solid_contact_pairs()
+  {
+    GrainSolidContacts &contacts = grain_solid_contacts_;
+    contacts.point_pairs.reinitialize(0);
+    contacts.min_distances.reinitialize(0);
+    contacts.compliances.reinitialize(0);
+    contacts.frictions.reinitialize(0);
+    contacts.lambdas.reinitialize(0);
+    contacts.coloring = {};
+    contacts.constraint_set.reset();
+
+    const int points_num = contacts.point_geo.size();
+    if (points_num < 2) {
+      return;
+    }
+    float max_radius = 0.0f;
+    float max_thickness = 0.0f;
+    for (const int i : IndexRange(points_num)) {
+      max_radius = std::max(max_radius, contacts.point_radius[i]);
+      max_thickness = std::max(max_thickness, contacts.point_thickness[i]);
+    }
+    constexpr float probe_factor = 1.25f;
+    const float cell_size = (2.0f * max_radius + max_thickness) * probe_factor;
+    if (!(cell_size > 0.0f)) {
+      return;
+    }
+
+    const Span<float3> positions = contacts.positions;
+    const Span<float> radii = contacts.point_radius;
+    const Span<float> thickness = contacts.point_thickness;
+    const Span<uint8_t> is_grain = contacts.point_is_grain;
+    const float cell_sq = cell_size * cell_size;
+
+    const auto is_candidate = [&](const int point_i0, const int point_i1,
+                                  const float r_sq) -> bool {
+      /* Exactly one side is a grain: grain/grain is solved by the grain contacts, solid/solid by
+       * the self contacts, so no pair is solved twice. */
+      if (point_i1 <= point_i0 || r_sq >= cell_sq || is_grain[point_i0] == is_grain[point_i1]) {
+        return false;
+      }
+      const float contact_distance = radii[point_i0] + radii[point_i1] +
+                                     std::max(thickness[point_i0], thickness[point_i1]);
+      const float probe = contact_distance * probe_factor;
+      return r_sq < probe * probe;
+    };
+
+    xpbd::FluidParticleGrid grid;
+    grid.build(positions, cell_size);
+
+    Array<int> counts(points_num, 0);
+    threading::parallel_for(IndexRange(points_num), 1024, [&](const IndexRange range) {
+      for (const int point_i0 : range) {
+        int count = 0;
+        grid.foreach_neighbor(
+            point_i0, positions, [&](const int point_i1, const float3 &, const float r_sq) {
+              count += is_candidate(point_i0, point_i1, r_sq) ? 1 : 0;
+            });
+        counts[point_i0] = count;
+      }
+    });
+
+    Array<int> offsets(points_num + 1);
+    int offset = 0;
+    for (const int point_i : IndexRange(points_num)) {
+      offsets[point_i] = offset;
+      offset += counts[point_i];
+    }
+    offsets[points_num] = offset;
+    const int pairs_num = offset;
+    if (pairs_num == 0) {
+      return;
+    }
+
+    contacts.point_pairs.reinitialize(pairs_num);
+    contacts.min_distances.reinitialize(pairs_num);
+    contacts.compliances.reinitialize(pairs_num);
+    contacts.frictions.reinitialize(pairs_num);
+
+    threading::parallel_for(IndexRange(points_num), 1024, [&](const IndexRange range) {
+      for (const int point_i0 : range) {
+        int cursor = offsets[point_i0];
+        grid.foreach_neighbor(
+            point_i0, positions, [&](const int point_i1, const float3 &, const float r_sq) {
+              if (!is_candidate(point_i0, point_i1, r_sq)) {
+                return;
+              }
+              /* Keep the grain on the "second" side of the constraint, so the friction of the
+               * granular material is the one that applies. */
+              const int grain_i = is_grain[point_i0] ? point_i0 : point_i1;
+              const int solid_i = is_grain[point_i0] ? point_i1 : point_i0;
+              contacts.point_pairs[cursor] = int2(solid_i, grain_i);
+              contacts.min_distances[cursor] = radii[point_i0] + radii[point_i1] +
+                                               std::max(thickness[point_i0], thickness[point_i1]);
+              contacts.compliances[cursor] = math::square(contacts.point_softness[grain_i]);
+              contacts.frictions[cursor] = math::sqrt(std::max(0.0f, contacts.point_friction[solid_i]) *
+                                                       std::max(0.0f, contacts.point_friction[grain_i]));
+              cursor++;
+            });
+      }
+    });
+
+    contacts.lambdas.reinitialize(pairs_num);
+    contacts.lambdas.fill(0.0f);
+    grain_solid_memory_ = std::make_unique<ResourceScope>(size_t(1) << 16);
+    contacts.coloring = xpbd::color_constraints__binary(contacts.point_pairs.as_span(),
+                                                        grain_solid_memory_->allocator());
+    contacts.constraint_set.emplace(contacts.affected_geo_indices,
+                                    contacts.point_pairs.as_span(),
+                                    contacts.min_distances.as_span(),
+                                    contacts.compliances.as_span(),
+                                    contacts.frictions.as_span(),
+                                    contacts.point_geo.as_span(),
+                                    contacts.point_local.as_span(),
+                                    contacts.point_inv_mass.as_span(),
+                                    error_scale_from_threshold(0.01f),
+                                    contacts.lambdas.as_mutable_span());
+  }
+
+  void simulate__update_grain_solid_contacts(const int solver_refs_i)
+  {
+    GrainSolidContacts &contacts = grain_solid_contacts_;
+    if (contacts.is_empty()) {
+      return;
+    }
+    const Span<xpbd::GeometryRef> refs = geometries_.solver_refs[solver_refs_i];
+    for (const int i : IndexRange(contacts.geometry_data_key.size())) {
+      const int data_key_i = contacts.geometry_data_key[i];
+      const Span<float3> positions = refs[data_key_i].positions;
+      if (int(positions.size()) != contacts.geometry_size[i]) {
+        continue;
+      }
+      contacts.positions.as_mutable_span()
+          .slice(contacts.geometry_start[i], contacts.geometry_size[i])
+          .copy_from(positions);
+    }
+    this->build_grain_solid_contact_pairs();
+  }
+
+  /** Rebuilds the grain/triangle contacts of this substep against the current surfaces. */
+  void simulate__update_grain_face_contacts(const int solver_refs_i)
+  {
+    GrainFaceContacts &contacts = grain_face_contacts_;
+    if (!grain_face_active_) {
+      return;
+    }
+    contacts.contact_offsets.reinitialize(0);
+    contacts.contact_points.clear();
+    contacts.contact_normals.clear();
+    contacts.contact_face_weights.clear();
+    contacts.contact_min_distances.clear();
+    contacts.contact_compliances.clear();
+    contacts.contact_frictions.clear();
+    contacts.contact_lambdas.reinitialize(0);
+    contacts.coloring = {};
+    contacts.constraint_set.reset();
+
+    const Span<xpbd::GeometryRef> refs = geometries_.solver_refs[solver_refs_i];
+    for (CoupledSurface &surface : grain_face_surfaces_) {
+      const Span<float3> positions = refs[surface.geometry_i].positions;
+      if (positions.size() != surface.mesh->verts_num) {
+        continue;
+      }
+      surface.prev_positions.as_mutable_span().copy_from(surface.mesh->vert_positions());
+      MutableSpan<float3> surface_positions = surface.mesh->vert_positions_for_write();
+      surface_positions.copy_from(positions);
+      surface.mesh->tag_positions_changed();
+      surface.bvh = surface.mesh->bvh_corner_tris();
+    }
+
+    const auto position = [&](const int global_point_i) -> const float3 & {
+      return refs[contacts.point_geo[global_point_i]].positions[contacts.point_local[global_point_i]];
+    };
+
+    const int grains_num = contacts.grain_points.size();
+    const int chunk_size = 1024;
+    const int chunks_num = std::max(1, (grains_num + chunk_size - 1) / chunk_size);
+    Array<Vector<GrainFaceContact>> chunk_contacts(chunks_num);
+    constexpr int MAX_CONTACTS_PER_GRAIN = 16;
+    threading::parallel_for(IndexRange(chunks_num), 1, [&](const IndexRange chunk_range) {
+      for (const int chunk_i : chunk_range) {
+        const int begin = chunk_i * chunk_size;
+        const int end = std::min(begin + chunk_size, grains_num);
+        Vector<GrainFaceContact> &out = chunk_contacts[chunk_i];
+        for (const int grain_i : IndexRange(begin, end - begin)) {
+          const int global_grain_i = contacts.grain_points[grain_i];
+          const float3 grain_pos = position(global_grain_i);
+          const float grain_radius = contacts.grain_radii[grain_i];
+          const float grain_thickness = contacts.grain_thickness[grain_i];
+          const int output_start = out.size();
+          for (const int surface_i : grain_face_surfaces_.index_range()) {
+            const CoupledSurface &surface = grain_face_surfaces_[surface_i];
+            if (surface.bvh.tree == nullptr) {
+              continue;
+            }
+            GrainFaceRangeQuery query;
+            query.surface = &surface;
+            query.surface_point_start = grain_face_surface_point_start_[surface_i];
+            query.grain = global_grain_i;
+            query.grain_position = grain_pos;
+            query.grain_radius = grain_radius;
+            query.grain_thickness = grain_thickness;
+            query.solid_radius = grain_face_surface_max_radius[surface_i];
+            query.grain_friction = contacts.grain_friction[grain_i];
+            query.grain_softness = contacts.grain_softness[grain_i];
+            query.solid_friction = grain_face_surface_friction[surface_i];
+            query.out = &out;
+            query.output_start = output_start;
+            query.max_contacts = MAX_CONTACTS_PER_GRAIN;
+            const float search_radius = grain_radius + query.solid_radius + grain_thickness;
+            BLI_bvhtree_range_query(surface.bvh.tree,
+                                    reinterpret_cast<const float *>(&grain_pos),
+                                    search_radius,
+                                    grain_face_range_query_callback,
+                                    &query);
+          }
+        }
+      }
+    });
+
+    int total = 0;
+    for (const Vector<GrainFaceContact> &chunk : chunk_contacts) {
+      total += chunk.size();
+    }
+    if (total == 0) {
+      return;
+    }
+    Vector<GrainFaceContact> all_contacts;
+    all_contacts.reserve(total);
+    for (const Vector<GrainFaceContact> &chunk : chunk_contacts) {
+      all_contacts.extend(chunk);
+    }
+    const auto key_less = [](const GrainFaceContact &a, const GrainFaceContact &b) {
+      if (a.grain != b.grain) {
+        return a.grain < b.grain;
+      }
+      if (a.triangle.x != b.triangle.x) {
+        return a.triangle.x < b.triangle.x;
+      }
+      if (a.triangle.y != b.triangle.y) {
+        return a.triangle.y < b.triangle.y;
+      }
+      return a.triangle.z < b.triangle.z;
+    };
+    parallel_sort(all_contacts.as_mutable_span(), key_less);
+    auto last = std::unique(
+        all_contacts.begin(),
+        all_contacts.end(),
+        [](const GrainFaceContact &a, const GrainFaceContact &b) {
+          return a.grain == b.grain && a.triangle.x == b.triangle.x &&
+                 a.triangle.y == b.triangle.y && a.triangle.z == b.triangle.z;
+        });
+
+    const int64_t max_contacts = std::min<int64_t>(1 << 20,
+                                                   std::max<int64_t>(1 << 14, int64_t(grains_num) * 8));
+    Vector<GrainFaceContact> limited;
+    limited.reserve(std::min<int64_t>(std::distance(all_contacts.begin(), last), max_contacts));
+    int last_grain = -1;
+    int grain_contacts = 0;
+    for (auto it = all_contacts.begin(); it != last; ++it) {
+      if (it->grain != last_grain) {
+        last_grain = it->grain;
+        grain_contacts = 0;
+      }
+      if (grain_contacts >= MAX_CONTACTS_PER_GRAIN) {
+        continue;
+      }
+      grain_contacts++;
+      limited.append(*it);
+      if (limited.size() >= max_contacts) {
+        break;
+      }
+    }
+
+    const int contacts_num = limited.size();
+    if (contacts_num == 0) {
+      return;
+    }
+    contacts.contact_offsets.reinitialize(contacts_num + 1);
+    contacts.contact_points.reinitialize(contacts_num * 4);
+    contacts.contact_normals.reinitialize(contacts_num);
+    contacts.contact_face_weights.reinitialize(contacts_num);
+    contacts.contact_min_distances.reinitialize(contacts_num);
+    contacts.contact_compliances.reinitialize(contacts_num);
+    contacts.contact_frictions.reinitialize(contacts_num);
+    for (const int contact_i : IndexRange(contacts_num)) {
+      const GrainFaceContact &contact = limited[contact_i];
+      const int base = contact_i * 4;
+      contacts.contact_offsets[contact_i] = base;
+      contacts.contact_points[base + 0] = contact.grain;
+      contacts.contact_points[base + 1] = contact.triangle.x;
+      contacts.contact_points[base + 2] = contact.triangle.y;
+      contacts.contact_points[base + 3] = contact.triangle.z;
+      contacts.contact_normals[contact_i] = contact.normal;
+      contacts.contact_face_weights[contact_i] = contact.face_weights;
+      contacts.contact_min_distances[contact_i] = contact.min_distance;
+      contacts.contact_compliances[contact_i] = contact.compliance;
+      contacts.contact_frictions[contact_i] = contact.friction;
+    }
+    contacts.contact_offsets[contacts_num] = contacts_num * 4;
+
+    contacts.contact_lambdas.reinitialize(contacts_num);
+    contacts.contact_lambdas.fill(0.0f);
+
+    grain_face_memory_ = std::make_unique<ResourceScope>(size_t(1) << 16);
+    const GroupedSpan<int> contact_points(OffsetIndices<int>(contacts.contact_offsets),
+                                          contacts.contact_points.as_span());
+    contacts.coloring = xpbd::color_constraints__n_ary(contact_points,
+                                                       grain_face_memory_->allocator());
+    contacts.constraint_set.emplace(contacts.affected_geo_indices,
+                                    contact_points,
+                                    contacts.contact_normals.as_span(),
+                                    contacts.contact_face_weights.as_span(),
+                                    contacts.contact_min_distances.as_span(),
+                                    contacts.contact_compliances.as_span(),
+                                    contacts.contact_frictions.as_span(),
+                                    contacts.point_geo.as_span(),
+                                    contacts.point_local.as_span(),
+                                    contacts.point_inv_mass.as_span(),
+                                    error_scale_from_threshold(0.01f),
+                                    contacts.contact_lambdas.as_mutable_span());
+  }
+
+  /** Applies the restitution of the grain/solid contacts after the velocity update. */
+  void simulate__grain_solid_velocity_solve(const int solver_refs_i)
+  {
+    GrainSolidContacts &contacts = grain_solid_contacts_;
+    if (!contacts.constraint_set.has_value() || contacts.point_pairs.is_empty()) {
+      return;
+    }
+    Span<xpbd::GeometryRef> refs = geometries_.solver_refs[solver_refs_i];
+    for (const int pair_i : contacts.point_pairs.index_range()) {
+      const int global_i0 = contacts.point_pairs[pair_i][0];
+      const int global_i1 = contacts.point_pairs[pair_i][1];
+      if (!contacts.point_is_grain[global_i1]) {
+        continue;
+      }
+      /* Only the granular side carries a restitution; the solid keeps its own velocity. */
+      const float restitution = contacts.point_restitution[global_i1];
+      if (restitution <= 0.0f) {
+        continue;
+      }
+      const int geo_i0 = contacts.point_geo[global_i0];
+      const int geo_i1 = contacts.point_geo[global_i1];
+      const int point_i0 = contacts.point_local[global_i0];
+      const int point_i1 = contacts.point_local[global_i1];
+      const float3 delta = refs[geo_i1].positions[point_i1] - refs[geo_i0].positions[point_i0];
+      float length;
+      const float3 normal = math::normalize_and_get_length(delta, length);
+      if (length <= 1e-8f) {
+        continue;
+      }
+      const float inv_m0 = contacts.point_inv_mass[global_i0];
+      const float inv_m1 = contacts.point_inv_mass[global_i1];
+      if (!(inv_m0 + inv_m1 > 0.0f)) {
+        continue;
+      }
+      float3 &v0 = refs[geo_i0].velocities[point_i0];
+      float3 &v1 = refs[geo_i1].velocities[point_i1];
+      const float relative_normal = math::dot(v1 - v0, normal);
+      if (relative_normal >= 0.0f) {
+        continue;
+      }
+      const float impulse = -(1.0f + restitution) * relative_normal / (inv_m0 + inv_m1);
+      v0 -= impulse * inv_m0 * normal;
+      v1 += impulse * inv_m1 * normal;
+    }
+  }
+
   /** Applies the restitution of the grain contacts after the position/velocity update. */
   void simulate__grain_velocity_solve(const int solver_refs_i)
   {
@@ -7015,12 +8745,38 @@ class XpbdSolverStep {
       if (!id_writer || !rest_writer || !cooldown_writer) {
         continue;
       }
-      id_writer.span.slice(slice).copy_from(contacts.clump_id.as_span().slice(slice));
-      rest_writer.span.slice(slice).copy_from(contacts.clump_rest.as_span().slice(slice));
-      cooldown_writer.span.slice(slice).copy_from(contacts.clump_cooldown.as_span().slice(slice));
+      /* `geometry_start` is the offset in the grain point space; these writers are per geometry, so
+       * their span is exactly the slice of this geometry. */
+      id_writer.span.copy_from(contacts.clump_id.as_span().slice(slice));
+      rest_writer.span.copy_from(contacts.clump_rest.as_span().slice(slice));
+      cooldown_writer.span.copy_from(contacts.clump_cooldown.as_span().slice(slice));
       id_writer.finish();
       rest_writer.finish();
       cooldown_writer.finish();
+    }
+  }
+
+  /** Writes the broken state of the glue back, so it survives to the next frame. */
+  void write_back_glue_state()
+  {
+    GlueBonds &bonds = glue_bonds_;
+    if (bonds.point_pairs.is_empty()) {
+      return;
+    }
+    for (const int i : IndexRange(bonds.geometry_data_key.size())) {
+      const int data_key_i = bonds.geometry_data_key[i];
+      GeometryData &geo_data = *geometries_.data[data_key_i];
+      const IndexRange slice(bonds.geometry_start[i], bonds.geometry_size[i]);
+      bke::SpanAttributeWriter<bool> writer =
+          geo_data.attributes.lookup_or_add_for_write_only_span<bool>(
+              attribute_names::glue_broken, AttrDomain::Point);
+      if (!writer) {
+        continue;
+      }
+      /* `geometry_start` is the offset in the glue point space; the writer is per geometry, so its
+       * span is exactly the slice of this geometry. */
+      writer.span.copy_from(bonds.point_broken.as_span().slice(slice));
+      writer.finish();
     }
   }
 
@@ -7089,6 +8845,18 @@ class XpbdSolverStep {
       }
       if (self_contact_is_bonded(contacts, point_i0, point_i1)) {
         return false;
+      }
+      /* The points of one glued assembly do not collide with each other while the glue disables it
+       * (a glued fragment assembly behaves like one body). The bond itself is the attachment, so a
+       * contact here would undo the glue in every iteration. */
+      if (!contacts.glue_island_ids.is_empty()) {
+        const int glue_island = contacts.glue_island_ids[point_i0];
+        if (glue_island >= 0 && glue_island == contacts.glue_island_ids[point_i1] &&
+            glue_island < contacts.glue_island_no_collide.size() &&
+            contacts.glue_island_no_collide[glue_island] != 0)
+        {
+          return false;
+        }
       }
       /* Inside one island, points that are already that close in the rest pose are neighbors in a
        * way the topology does not express (the third ring of a finely tessellated sheet); they
@@ -7452,6 +9220,10 @@ class XpbdSolverStep {
       Array<bool> tether_values;
       this->materialize_bool_param(
           data_key_i, attribute_names::guide_tether, false, tether_values);
+      /** Missing attribute keeps the old two way behavior, the cheaper one way is opt in. */
+      Array<bool> two_way_values;
+      this->materialize_bool_param(
+          data_key_i, attribute_names::guide_tether_two_way, true, two_way_values);
       const DataKey &data_key = geometries_.data_keys[data_key_i];
       GeometrySetData &geo_set_data = geometries_.geometry_sets[data_key.geo_bundle_i];
 
@@ -7465,6 +9237,9 @@ class XpbdSolverStep {
       const VArraySpan<float3> rest_positions = rest_attr;
       const Span<float3> positions = geo_data.position_attr.span;
       const bool has_rest_positions = rest_positions.size() == geo_data.size;
+      const VArray<math::Quaternion> rest_rotations =
+          *geo_data.attributes.lookup<math::Quaternion>("rest_rotation", AttrDomain::Point);
+      const bool has_rest_rotations = rest_rotations.size() == geo_data.size;
 
       /**
        * The curves that have `Guide Tether` on are the children, the others are the guides. A
@@ -7528,12 +9303,21 @@ class XpbdSolverStep {
           const int child_point = child_points[child_k];
           const int guide_point = guide_points[std::min(guide_k, guide_num - 1)];
           contacts.point_pairs.append(int2(offset + child_point, offset + guide_point));
-          const float3 rest_offset =
+          const float3 rest_delta =
               has_rest_positions ?
                   rest_positions[child_point] - rest_positions[guide_point] :
                   positions[child_point] - positions[guide_point];
+          /* Store the offset in the rest frame of the guide so the wisp turns with its guide. */
+          math::Quaternion guide_rest_rotation = math::Quaternion::identity();
+          float3 rest_offset = rest_delta;
+          if (has_rest_rotations) {
+            guide_rest_rotation = rest_rotations[guide_point];
+            rest_offset = math::transform_point(math::invert(guide_rest_rotation), rest_delta);
+          }
           contacts.rest_offsets.append(rest_offset);
+          contacts.guide_rest_rotations.append(guide_rest_rotation);
           contacts.compliances.append(compliances[child_point]);
+          contacts.two_way.append(two_way_values[child_point]);
         }
       }
       contacts.affected_geo_indices.append(data_key_i);
@@ -7547,16 +9331,53 @@ class XpbdSolverStep {
     const int tethers_num = contacts.point_pairs.size();
     contacts.lambdas.reinitialize(tethers_num);
     contacts.lambdas.fill(float3(0.0f));
-    guide_tether_memory_ = std::make_unique<ResourceScope>(size_t(1) << 16);
-    contacts.coloring = xpbd::color_constraints__binary(contacts.point_pairs.as_span(),
-                                                        guide_tether_memory_->allocator());
+
+    /* Group the tethers by guide point: a guide and all of its children are solved as one block,
+     * which keeps stiff tethers stable and needs a single parallel pass instead of one pass per
+     * color. The groups are disjoint (every child point has one tether, every guide point belongs
+     * to one group), so they can be solved in parallel and the order does not affect the result. */
+    Array<int> group_by_point(contacts.point_inv_mass.size(), -1);
+    for (const int tether_i : IndexRange(tethers_num)) {
+      const int guide_point = contacts.point_pairs[tether_i][1];
+      if (group_by_point[guide_point] < 0) {
+        group_by_point[guide_point] = int(contacts.group_guides.size());
+        contacts.group_guides.append(guide_point);
+        contacts.group_rest_rotations.append(contacts.guide_rest_rotations[tether_i]);
+      }
+    }
+    const int groups_num = int(contacts.group_guides.size());
+    contacts.group_offsets.reinitialize(groups_num + 1);
+    contacts.group_offsets.fill(0);
+    for (const int tether_i : IndexRange(tethers_num)) {
+      const int group_i = group_by_point[contacts.point_pairs[tether_i][1]];
+      contacts.group_offsets[group_i + 1]++;
+    }
+    for (const int group_i : IndexRange(groups_num)) {
+      contacts.group_offsets[group_i + 1] += contacts.group_offsets[group_i];
+    }
+    contacts.group_tethers.reinitialize(tethers_num);
+    Array<int> group_cursor(groups_num);
+    for (const int group_i : IndexRange(groups_num)) {
+      group_cursor[group_i] = contacts.group_offsets[group_i];
+    }
+    for (const int tether_i : IndexRange(tethers_num)) {
+      const int group_i = group_by_point[contacts.point_pairs[tether_i][1]];
+      contacts.group_tethers[group_cursor[group_i]++] = tether_i;
+    }
+
     contacts.constraint_set.emplace(contacts.affected_geo_indices,
                                     contacts.point_pairs.as_span(),
                                     contacts.rest_offsets.as_span(),
+                                    contacts.guide_rest_rotations.as_span(),
                                     contacts.compliances.as_span(),
+                                    contacts.two_way.as_span(),
                                     contacts.point_geo.as_span(),
                                     contacts.point_local.as_span(),
                                     contacts.point_inv_mass.as_span(),
+                                    contacts.group_guides.as_span(),
+                                    contacts.group_offsets.as_span(),
+                                    contacts.group_tethers.as_span(),
+                                    contacts.group_rest_rotations.as_span(),
                                     error_scale_from_threshold(0.01f),
                                     contacts.lambdas.as_mutable_span());
     guide_tether_active_ = true;
@@ -8054,11 +9875,40 @@ class XpbdSolverStep {
     const int chunks_num = std::max(1, (segments_num + chunk_size - 1) / chunk_size);
     Array<Vector<HairSolidContact>> chunk_contacts(chunks_num);
     constexpr int MAX_CONTACTS_PER_SEGMENT = 32;
+
+    /* Broad phase for the solids that are points (grains, sphere packed rigid pieces): a grid over
+     * their positions, queried along every hair segment. The surfaces above use their own BVH. */
+    Array<float3> sphere_positions;
+    xpbd::FluidParticleGrid sphere_grid;
+    float sphere_cell_size = 0.0f;
+    if (!contacts.sphere_points.is_empty()) {
+      float max_sphere_radius = 0.0f;
+      for (const float sphere_radius : contacts.sphere_radii) {
+        max_sphere_radius = std::max(max_sphere_radius, sphere_radius);
+      }
+      float max_segment_radius = 0.0f;
+      float max_segment_thickness = 0.0f;
+      for (const int segment_i : IndexRange(segments_num)) {
+        max_segment_radius = std::max(max_segment_radius, contacts.segment_radius[segment_i]);
+        max_segment_thickness = std::max(max_segment_thickness,
+                                         contacts.segment_thickness[segment_i]);
+      }
+      sphere_cell_size = (max_sphere_radius + max_segment_radius + max_segment_thickness) * 1.25f;
+      if (sphere_cell_size > 0.0f) {
+        sphere_positions.reinitialize(contacts.sphere_points.size());
+        for (const int i : contacts.sphere_points.index_range()) {
+          sphere_positions[i] = position(contacts.sphere_points[i]);
+        }
+        sphere_grid.build(sphere_positions, sphere_cell_size);
+      }
+    }
+
     threading::parallel_for(IndexRange(chunks_num), 1, [&](const IndexRange chunk_range) {
       for (const int chunk_i : chunk_range) {
         const int begin = chunk_i * chunk_size;
         const int end = std::min(begin + chunk_size, segments_num);
         Vector<HairSolidContact> &out = chunk_contacts[chunk_i];
+        Vector<int> sphere_candidates;
         for (const int segment_i : IndexRange(begin, end - begin)) {
           const float3 p0 = position(contacts.segment_point_a[segment_i]);
           const float3 p1 = position(contacts.segment_point_b[segment_i]);
@@ -8090,6 +9940,66 @@ class XpbdSolverStep {
                                     search_radius,
                                     hair_solid_range_query_callback,
                                     &query);
+          }
+
+          if (sphere_cell_size <= 0.0f || out.size() - output_start >= MAX_CONTACTS_PER_SEGMENT) {
+            continue;
+          }
+          const float3 segment = p1 - p0;
+          const float segment_length_sq = math::length_squared(segment);
+          /* Sample along the segment at half a cell, so a sphere between two samples is still
+           * found; the candidates are deduplicated below. */
+          const int steps = std::clamp(
+              int(std::ceil(math::sqrt(segment_length_sq) / (0.5f * sphere_cell_size))) + 1, 1, 64);
+          sphere_candidates.clear();
+          for (const int step_i : IndexRange(steps)) {
+            const float t = steps > 1 ? float(step_i) / float(steps - 1) : 0.0f;
+            const float3 query = math::interpolate(p0, p1, t);
+            sphere_grid.foreach_neighbor_at(
+                query, sphere_positions, [&](const int sphere_i, const float3 &, const float) {
+                  sphere_candidates.append(sphere_i);
+                });
+          }
+          if (sphere_candidates.is_empty()) {
+            continue;
+          }
+          std::sort(sphere_candidates.begin(), sphere_candidates.end());
+          sphere_candidates.resize(
+              int(std::unique(sphere_candidates.begin(), sphere_candidates.end()) -
+                  sphere_candidates.begin()));
+          for (const int sphere_i : sphere_candidates) {
+            if (out.size() - output_start >= MAX_CONTACTS_PER_SEGMENT) {
+              break;
+            }
+            const int global_i = contacts.sphere_points[sphere_i];
+            const float3 sphere_center = position(global_i);
+            const float s = segment_length_sq > 1e-12f ?
+                                math::clamp(math::dot(sphere_center - p0, segment) /
+                                                segment_length_sq,
+                                            0.0f,
+                                            1.0f) :
+                                0.0f;
+            const float3 q_segment = math::interpolate(p0, p1, s);
+            float distance;
+            float3 normal = math::normalize_and_get_length(q_segment - sphere_center, distance);
+            const float min_distance = radius + contacts.sphere_radii[sphere_i] + thickness +
+                                       contacts.sphere_thickness[sphere_i];
+            if (!(distance < min_distance)) {
+              continue;
+            }
+            if (distance <= 1e-8f) {
+              normal = float3(1.0f, 0.0f, 0.0f);
+            }
+            HairSolidContact contact;
+            contact.segment = segment_i;
+            /* A sphere is a degenerate triangle: the closest point is the center and the three
+             * weights put all of the correction on it. */
+            contact.triangle = int3(global_i);
+            contact.normal = normal;
+            contact.segment_s = s;
+            contact.face_weights = float3(1.0f, 0.0f, 0.0f);
+            contact.min_distance = min_distance;
+            out.append(contact);
           }
         }
       }
@@ -9055,6 +10965,11 @@ class XpbdSolverStep {
      * #simulate__gpu_fluid_substep_unchunked. */
     const GeometryDataChunk &chunk = geometries_.chunks[chunk_i];
     const GeometryData &geo_data = *geometries_.data[chunk.data_key_i];
+    /* The device owns the positions of its fluid, so the pin blend (which runs on the host after
+     * the iterations) would be overwritten by the downloaded state. */
+    if (geo_data.pin_blend_active) {
+      return "animated pins";
+    }
     if (geo_data.uses_rotation || geo_data.curves != nullptr) {
       return "curves or rotations";
     }
@@ -9727,6 +11642,13 @@ class XpbdSolverStep {
     if (guide_tether_active_) {
       return "guide tether";
     }
+    if (glue_active_) {
+      return "glue constraints";
+    }
+    if (geo_data.pin_blend_active) {
+      /* The pin blend runs on the host after the iterations, the device would lose it. */
+      return "animated pins";
+    }
     if (hair_solid_active_) {
       return "hair/solid contacts";
     }
@@ -10154,6 +12076,12 @@ class XpbdSolverStep {
     if (grain_contacts_.constraint_set.has_value()) {
       grain_contacts_.constraint_set->reset_forces();
     }
+    if (grain_solid_contacts_.constraint_set.has_value()) {
+      grain_solid_contacts_.constraint_set->reset_forces();
+    }
+    if (grain_face_contacts_.constraint_set.has_value()) {
+      grain_face_contacts_.constraint_set->reset_forces();
+    }
     /* The hair contacts are built once per frame and keep their multipliers across the substeps, so
      * reset them like every other constraint set. */
     if (hair_contacts_.constraint_set.has_value()) {
@@ -10161,6 +12089,9 @@ class XpbdSolverStep {
     }
     if (guide_tether_contacts_.constraint_set.has_value()) {
       guide_tether_contacts_.constraint_set->reset_forces();
+    }
+    if (glue_bonds_.constraint_set.has_value()) {
+      glue_bonds_.constraint_set->reset_forces();
     }
   }
 
@@ -10247,6 +12178,39 @@ class XpbdSolverStep {
              int(contacts.point_pairs.size()));
     }
 
+    if (glue_bonds_.constraint_set.has_value()) {
+      /* The glue bonds span all geometries (a cloth glued to a soft body) and are solved before the
+       * contacts, so a contact that a bond pulls a piece into still has the last word about
+       * penetration. */
+      xpbd::GlueConstraintSet &constraint = *glue_bonds_.constraint_set;
+      for (const int color_i : glue_bonds_.coloring.colors.index_range()) {
+        const IndexMask &mask = glue_bonds_.coloring.colors[color_i];
+        threading::parallel_for(mask.index_range(), 512, [&](const IndexRange range) {
+          const IndexMask sliced_mask = mask.slice(range);
+          xpbd::GaussSeidelUpdater updater{solver_refs};
+          constraint.solve_sequential(solve_params, updater, sliced_mask);
+          error_tls.local().total_error_squared += updater.total_error_squared();
+          error_tls.local().total_error_count += updater.total_error_count();
+        });
+      }
+      if (glue_bonds_.any_break->load(std::memory_order_relaxed)) {
+        glue_bonds_.any_break->store(false, std::memory_order_relaxed);
+        /* Only a broken bond sets a flag, so this walks the list only in the frames that actually
+         * tear something. A disabled bond is not solved again in this frame, and the two points are
+         * marked so the next frame does not re-create it (unless `Repair` is on). */
+        for (const int bond_i : glue_bonds_.point_pairs.index_range()) {
+          if (glue_bonds_.break_flags[bond_i] == 0) {
+            continue;
+          }
+          glue_bonds_.break_flags[bond_i] = 0;
+          glue_bonds_.enabled[bond_i] = false;
+          const int2 &pair = glue_bonds_.point_pairs[bond_i];
+          glue_bonds_.point_broken[pair[0]] = true;
+          glue_bonds_.point_broken[pair[1]] = true;
+        }
+      }
+    }
+
     if (self_contacts_.constraint_set.has_value()) {
       /* The contacts span all geometries (a cloth against a soft body is one contact), which is
        * why this is not part of the per chunk loop above. */
@@ -10305,6 +12269,39 @@ class XpbdSolverStep {
       }
     }
 
+    if (grain_solid_contacts_.constraint_set.has_value()) {
+      /* The grains against the other solids: friction and non-penetration between two different
+       * material types (sand on a cloth, grains inside a soft body, sand on a rigid piece). It is a
+       * separate set from the grain/grain and solid/solid contacts, so no pair is solved twice. */
+      xpbd::GrainContactConstraintSet &constraint = *grain_solid_contacts_.constraint_set;
+      for (const int color_i : grain_solid_contacts_.coloring.colors.index_range()) {
+        const IndexMask &mask = grain_solid_contacts_.coloring.colors[color_i];
+        threading::parallel_for(mask.index_range(), 512, [&](const IndexRange range) {
+          const IndexMask sliced_mask = mask.slice(range);
+          xpbd::GaussSeidelUpdater updater{solver_refs};
+          constraint.solve_sequential(solve_params, updater, sliced_mask);
+          error_tls.local().total_error_squared += updater.total_error_squared();
+          error_tls.local().total_error_count += updater.total_error_count();
+        });
+      }
+    }
+
+    if (grain_face_contacts_.constraint_set.has_value()) {
+      /* The grains against the triangles of the cloth and the soft bodies. This is what makes a
+       * coarse cloth (or a soft body) solid for the granular material at any mesh resolution. */
+      xpbd::PointFaceContactConstraintSet &constraint = *grain_face_contacts_.constraint_set;
+      for (const int color_i : grain_face_contacts_.coloring.colors.index_range()) {
+        const IndexMask &mask = grain_face_contacts_.coloring.colors[color_i];
+        threading::parallel_for(mask.index_range(), 512, [&](const IndexRange range) {
+          const IndexMask sliced_mask = mask.slice(range);
+          xpbd::GaussSeidelUpdater updater{solver_refs};
+          constraint.solve_sequential(solve_params, updater, sliced_mask);
+          error_tls.local().total_error_squared += updater.total_error_squared();
+          error_tls.local().total_error_count += updater.total_error_count();
+        });
+      }
+    }
+
     if (hair_contacts_.constraint_set.has_value()) {
       /* The hair contacts also span all curve geometries, so they are solved after the per chunk
        * constraints and the point contacts. */
@@ -10340,18 +12337,18 @@ class XpbdSolverStep {
 
     if (guide_tether_contacts_.constraint_set.has_value()) {
       /* The guide tethers are solved after the contacts: a child that a contact moved now pulls its
-       * guide with it (the correction is split by inverse mass, so the effect is two way). */
+       * guide with it (the correction is split by inverse mass, so the effect is two way).
+       *
+       * Every guide point and all of its children are solved as one block, so there is one pass
+       * instead of one pass per tether color, and the groups do not share points so they can be
+       * solved in parallel. */
       xpbd::GuideTetherConstraintSet &constraint = *guide_tether_contacts_.constraint_set;
-      for (const int color_i : guide_tether_contacts_.coloring.colors.index_range()) {
-        const IndexMask &mask = guide_tether_contacts_.coloring.colors[color_i];
-        threading::parallel_for(mask.index_range(), 512, [&](const IndexRange range) {
-          const IndexMask sliced_mask = mask.slice(range);
-          xpbd::GaussSeidelUpdater updater{solver_refs};
-          constraint.solve_sequential(solve_params, updater, sliced_mask);
-          error_tls.local().total_error_squared += updater.total_error_squared();
-          error_tls.local().total_error_count += updater.total_error_count();
-        });
-      }
+      threading::parallel_for(IndexRange(constraint.group_num()), 16, [&](const IndexRange range) {
+        xpbd::GaussSeidelUpdater updater{solver_refs};
+        constraint.solve_groups(solve_params, updater, range);
+        error_tls.local().total_error_squared += updater.total_error_squared();
+        error_tls.local().total_error_count += updater.total_error_count();
+      });
     }
 
     float total_error_squared = 0.0f;

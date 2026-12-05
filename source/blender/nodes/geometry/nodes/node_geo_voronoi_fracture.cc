@@ -1260,6 +1260,47 @@ static Mesh *shell_cell_to_mesh(const Mesh &source,
 }
 
 /**
+ * Drop the vertices that no face references and remap the faces.
+ *
+ * `shell_cell` creates a vertex as soon as a clipped triangle needs it, but the cell planes can
+ * still cut the triangle away completely; those vertices then stay behind. They are invisible, but
+ * they are *not* harmless: `Rigid Body Solver` builds the collision hull from the piece's vertices,
+ * so a handful of loose vertices made the hull span the whole neighbourhood of the piece. The
+ * neighbours then overlapped by centimetres, `Ignore Initial Overlap` took those pairs out of
+ * collision for good, and a fractured shell looked as if the fragments were glued together.
+ */
+static void shell_cell_compact(ShellCell &cell)
+{
+  if (cell.verts.is_empty()) {
+    return;
+  }
+  Array<int> remap(cell.verts.size(), -1);
+  int used = 0;
+  for (int &vert : cell.corner_verts) {
+    int &slot = remap[vert];
+    if (slot < 0) {
+      slot = used++;
+    }
+    vert = slot;
+  }
+  if (used == int(cell.verts.size())) {
+    return;
+  }
+  Vector<float3> verts(used);
+  Vector<ShellVertexRef> refs(used);
+  for (const int i : IndexRange(cell.verts.size())) {
+    const int slot = remap[i];
+    if (slot < 0) {
+      continue;
+    }
+    verts[slot] = cell.verts[i];
+    refs[slot] = cell.vert_refs[i];
+  }
+  cell.verts = std::move(verts);
+  cell.vert_refs = std::move(refs);
+}
+
+/**
  * Cut one cell out of the surface, for shell mode. Only the triangles near the cell are visited and
  * nothing is capped, so this needs neither a BMesh nor a closed input.
  */
@@ -1459,6 +1500,8 @@ static std::optional<Fragment> shell_cell(const Mesh &source,
   if (cell.face_offsets.size() < 2) {
     return std::nullopt;
   }
+  /* The planes above may have discarded triangles whose vertices were already created. */
+  shell_cell_compact(cell);
 
   Fragment fragment;
   fragment.bounds_min = float3(FLT_MAX);

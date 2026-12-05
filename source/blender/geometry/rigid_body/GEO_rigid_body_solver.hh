@@ -30,6 +30,9 @@ struct BodyState {
   /** Velocity damping per second, matching Jolt's `mLinearDamping` / `mAngularDamping`. */
   float linear_damping = 0.05f;
   float angular_damping = 0.05f;
+  /** Contact material of the body. The collider's friction is combined with this by Jolt. */
+  float friction = 0.6f;
+  float restitution = 0.0f;
   /** True when the body is asleep (not integrated until something wakes it). */
   bool sleeping = false;
   /**
@@ -72,6 +75,8 @@ enum class ShapeType : int {
   ConvexHull = 2,
   /** Capsule along the body's local Y axis, optionally shifted by #BodyShape::local_offset. */
   Capsule = 3,
+  /** Cylinder along the body's local Y axis, optionally shifted by #BodyShape::local_offset. */
+  Cylinder = 4,
 };
 
 /**
@@ -89,6 +94,9 @@ struct BodyShape {
   float capsule_half_height = 0.0f;
   /** Used by #ShapeType::Capsule. */
   float capsule_radius = 0.05f;
+  /** Used by #ShapeType::Cylinder: half the height (along local Y) and the radius. */
+  float cylinder_half_height = 0.0f;
+  float cylinder_radius = 0.05f;
   /**
    * Translation of the shape relative to the body origin. A bone body keeps its origin at the bone
    * head, so its capsule is shifted by half the bone length along local Y.
@@ -211,6 +219,18 @@ struct ConstraintFeedback {
   float3 body_a_world = float3(0.0f);
   float3 body_b_world = float3(0.0f);
   bool has_world_anchors = false;
+  /**
+   * State of a hinge or slider joint, for HUDs and closed loop controllers. Not every constraint
+   * has one (a weld or a distance joint leaves #has_joint_state false).
+   *
+   * - joint_position: hinge angle in radians, slider travel in metres.
+   * - joint_velocity: relative angular velocity (rad/s) or linear velocity along the slider (m/s).
+   * - joint_force: motor impulse of the last step converted to N m / N (0 when no motor is set).
+   */
+  bool has_joint_state = false;
+  float joint_position = 0.0f;
+  float joint_velocity = 0.0f;
+  float joint_force = 0.0f;
 };
 
 /**
@@ -259,7 +279,7 @@ struct ConstraintDef {
   /**
    * 0 = fixed (weld), 1 = soft (springy translation, rigid rotation), 2 = swing-twist (ball joint
    * with a cone and a twist limit), 3 = hinge (one axis with angular limits), 4 = cone,
-   * 5 = distance.
+   * 5 = distance, 6 = slider (prismatic: one translation axis, no rotation).
    */
   int type = 0;
   /**
@@ -300,6 +320,37 @@ struct ConstraintDef {
   /** Distance joint range in metres (0/0 keeps the two anchors together). */
   float distance_min = 0.0f;
   float distance_max = 0.0f;
+  /**
+   * Slider (type 6) travel along the joint frame's X axis, in metres. The rest position is 0; a
+   * suspension usually uses a negative compression range and a positive extension range. Both
+   * values 0 mean "no limits" (a slider without end stops).
+   */
+  float slider_min = 0.0f;
+  float slider_max = 0.0f;
+  /**
+   * Runtime motor settings. These are deliberately *not* part of the world signature: a driver
+   * changes them every frame, and rebuilding the world for that would throw away the warm started
+   * contacts (and re-weld every glue constraint). They are applied to the live Jolt constraint
+   * before every frame instead.
+   *
+   * - state 0 = off, 1 = velocity motor, 2 = position motor.
+   * - target is rad/s or rad for angular joints, m/s or m for the slider.
+   * - max_force is N m for angular joints and N for the slider; 0 means "no limit".
+   * - frequency / damping configure the spring of a position motor (Hz, damping ratio).
+   * - friction is the maximum friction torque/force while the motor is off (brakes, handbrake).
+   */
+  int motor_state = 0;
+  float motor_target = 0.0f;
+  float motor_max_force = 0.0f;
+  float motor_frequency = 2.0f;
+  float motor_damping = 1.0f;
+  float motor_friction = 0.0f;
+  /**
+   * Stable identifier of the joint point the constraint was created from. Live `Joint Controls`
+   * are matched against this, so a controller does not depend on the ordering of the constraint
+   * cloud. Not used by the physics world itself.
+   */
+  int joint_id = -1;
   /**
    * Disable collision between the two bodies while this constraint exists. Joint-connected bones
    * would otherwise push each other apart at the joint.
