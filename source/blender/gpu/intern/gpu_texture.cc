@@ -415,6 +415,43 @@ gpu::Texture *GPU_texture_create_compressed_2d(const char *name,
   return reinterpret_cast<gpu::Texture *>(tex);
 }
 
+gpu::Texture *GPU_texture_create_compressed_2d_array(const char *name,
+                                                     int width,
+                                                     int height,
+                                                     int layers,
+                                                     int mip_len,
+                                                     gpu::TextureFormat format,
+                                                     eGPUTextureUsage usage,
+                                                     const void *data)
+{
+  Texture *tex = GPUBackend::get()->texture_alloc(name);
+  tex->usage_set(usage);
+  if (!tex->init_2D(width, height, layers, mip_len, format)) {
+    delete tex;
+    return nullptr;
+  }
+  if (data != nullptr) {
+    size_t ofs = 0;
+    for (int mip = 0; mip < mip_len; mip++) {
+      int extent[3] = {1, 1, 1};
+      tex->mip_size_get(mip, extent);
+      const size_t layer_size = size_t((extent[0] + 3) / 4) * size_t((extent[1] + 3) / 4) *
+                                to_block_size(format);
+      for (int layer = 0; layer < layers; layer++) {
+        int offset[3] = {0, 0, layer};
+        int upload_extent[3] = {extent[0], extent[1], 1};
+        tex->update_sub(mip,
+                        offset,
+                        upload_extent,
+                        to_texture_data_format(format),
+                        static_cast<const uchar *>(data) + ofs);
+        ofs += layer_size;
+      }
+    }
+  }
+  return reinterpret_cast<gpu::Texture *>(tex);
+}
+
 gpu::Texture *GPU_texture_create_from_vertbuf(const char *name, gpu::VertBuf *vert)
 {
 #ifndef NDEBUG
@@ -956,6 +993,14 @@ const char *GPU_texture_format_name(TextureFormat texture_format)
       return "RGBA8_DXT3";
     case TextureFormat::SNORM_DXT5:
       return "RGBA8_DXT5";
+    case TextureFormat::UNORM_BC4:
+      return "R8_BC4";
+    case TextureFormat::UNORM_BC5:
+      return "RG8_BC5";
+    case TextureFormat::UNORM_BC7:
+      return "RGBA8_BC7";
+    case TextureFormat::SRGB_BC7:
+      return "SRGB8_A8_BC7";
     case TextureFormat::SRGBA_8_8_8:
       return "SRGB8";
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
@@ -1098,6 +1143,11 @@ size_t GPU_texture_component_len(TextureFormat tex_format)
 size_t GPU_texture_dataformat_size(eGPUDataFormat data_format)
 {
   return to_bytesize(data_format);
+}
+
+size_t GPU_texture_format_size(gpu::TextureFormat format)
+{
+  return to_bytesize(format);
 }
 
 /** \} */

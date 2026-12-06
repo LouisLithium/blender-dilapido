@@ -145,6 +145,10 @@ static ConversionType type_of_conversion_float(const TextureFormat host_format,
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
       /* Not an actual "conversion", but compressed texture upload code
        * pretends that host data is a float. It is actually raw BCn bits. */
       return ConversionType::PASS_THROUGH;
@@ -260,6 +264,10 @@ static ConversionType type_of_conversion_int(TextureFormat device_format)
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
     case TextureFormat::SRGBA_8_8_8:
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
     case TextureFormat::SFLOAT_32_DEPTH:
@@ -344,6 +352,10 @@ static ConversionType type_of_conversion_uint(TextureFormat device_format)
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
     case TextureFormat::SRGBA_8_8_8:
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
     case TextureFormat::UNORM_16_DEPTH:
@@ -420,6 +432,10 @@ static ConversionType type_of_conversion_half(TextureFormat device_format)
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
     case TextureFormat::SRGBA_8_8_8:
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
     case TextureFormat::SFLOAT_32_DEPTH:
@@ -499,6 +515,10 @@ static ConversionType type_of_conversion_ubyte(TextureFormat device_format)
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
     case TextureFormat::SRGBA_8_8_8:
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
     case TextureFormat::SFLOAT_32_DEPTH:
@@ -548,6 +568,10 @@ static ConversionType type_of_conversion_uint248(const TextureFormat device_form
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
 
       /* #TextureFormat::SFLOAT_32_32_32 Not supported by vendors. */
     case TextureFormat::SFLOAT_32_32_32:

@@ -100,6 +100,9 @@ struct ImageRuntime {
   int gpu_stream_lod_final = -1;
   int gpu_stream_lod_pending = -1;
   int gpu_stream_lod_pending_frames = 0;
+  /* The resident streaming texture uses BC5 for a normal map. The material
+   * shader reconstructs Z and must not rely on the blue channel. */
+  bool gpu_stream_bc5 = false;
   /* Full resolution of the source image, cached to avoid loading the ImBuf just
    * to convert feedback density to a mip level. */
   int gpu_stream_width = 0;
@@ -751,6 +754,11 @@ ImageGPUTextures BKE_image_get_gpu_material_texture_try(Image *image,
  * Used by the offline coarse pre-pass. */
 void BKE_image_texture_streaming_set_forced_lod(int lod);
 void BKE_image_texture_streaming_set_enabled(bool enabled);
+/* Enable BC1 color and BC5 normal compression. Existing viewport textures keep
+ * their current format until their next LOD reload. */
+void BKE_image_texture_streaming_set_compression(bool color, bool normals, bool data);
+/* Drop the in-memory compressed mip chain cache. Disk caches are left intact. */
+void BKE_image_texture_streaming_clear_compression_cache();
 void BKE_image_texture_streaming_set_budget_mb(int budget_mb);
 /* Global texture resolution scale from Simplify (1.0 = full resolution). All
  * image GPU textures are recreated when the effective scale changes. */
@@ -789,7 +797,18 @@ void BKE_image_texture_streaming_staging_finish_uploads();
 bool BKE_image_texture_streaming_mip_ready(Image *image,
                                            ImageUser *iuser,
                                            uint32_t density_q);
-
+/* True if an on-disk `.tx` mip cache exists for this image/user. */
+bool BKE_image_texture_streaming_has_tx_cache(Image *image, ImageUser *iuser);
+/* Mip level the material upload will use for this image in the current pass. */
+int BKE_image_texture_streaming_material_lod(Image *image, ImageUser *iuser, uint32_t density_q);
+/* True if the upload path will decode the full source image (no `.tx` mip used). */
+bool BKE_image_texture_streaming_material_needs_full_preload(Image *image,
+                                                             ImageUser *iuser,
+                                                             uint32_t density_q);
+/* Start an asynchronous `.tx` mip decode for the material upload. */
+bool BKE_image_texture_streaming_prefetch_material(Image *image,
+                                                   ImageUser *iuser,
+                                                   uint32_t density_q);
 /** Runtime statistics for the mip streaming cache. */
 struct ImageTextureStreamingStats {
   int64_t resident_bytes;

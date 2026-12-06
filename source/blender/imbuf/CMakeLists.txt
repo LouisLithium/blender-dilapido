@@ -17,6 +17,7 @@ set(INC_SYS
 
 set(SRC
   intern/allocimbuf.cc
+  intern/bc7enc.c
   intern/cache.cc
   intern/colormanagement.cc
   intern/colormanagement_inline.h
@@ -45,6 +46,7 @@ set(SRC
   intern/thumbs.cc
   intern/thumbs_blend.cc
   intern/thumbs_font.cc
+  intern/texture_compress.cc
   intern/transform.cc
   intern/util.cc
   intern/util_gpu.cc

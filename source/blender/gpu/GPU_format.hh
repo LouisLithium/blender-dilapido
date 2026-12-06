@@ -110,6 +110,10 @@ namespace blender::gpu {
 #define SNORM_DXT1_(impl)               impl(/* n/a */, 1,   1,    SNORM_DXT1,             BC1_RGBA_UNORM_BLOCK,     BC1_RGBA,              /* n/a */,             COMPRESSED_RGBA_S3TC_DXT1_EXT,       /* n/a */   )
 #define SNORM_DXT3_(impl)               impl(/* n/a */, 1,   1,    SNORM_DXT3,             BC2_UNORM_BLOCK,          BC2_RGBA,              /* n/a */,             COMPRESSED_RGBA_S3TC_DXT3_EXT,       /* n/a */   )
 #define SNORM_DXT5_(impl)               impl(/* n/a */, 1,   1,    SNORM_DXT5,             BC3_UNORM_BLOCK,          BC3_RGBA,              /* n/a */,             COMPRESSED_RGBA_S3TC_DXT5_EXT,       /* n/a */   )
+#define UNORM_BC4_(impl)                impl(/* n/a */, 1,   1,    UNORM_BC4,              BC4_UNORM_BLOCK,          BC4_RUnorm,            /* n/a */,             COMPRESSED_RED_RGTC1,                /* n/a */   )
+#define UNORM_BC5_(impl)                impl(/* n/a */, 1,   1,    UNORM_BC5,              BC5_UNORM_BLOCK,          BC5_RGUnorm,           /* n/a */,             COMPRESSED_RG_RGTC2,                 /* n/a */   )
+#define UNORM_BC7_(impl)                impl(/* n/a */, 1,   1,    UNORM_BC7,              BC7_UNORM_BLOCK,          BC7_RGBAUnorm,         /* n/a */,             COMPRESSED_RGBA_BPTC_UNORM,          /* n/a */   )
+#define SRGB_BC7_(impl)                 impl(/* n/a */, 1,   1,    SRGB_BC7,               BC7_SRGB_BLOCK,           BC7_RGBAUnorm_sRGB,    /* n/a */,             COMPRESSED_SRGB_ALPHA_BPTC_UNORM,    /* n/a */   )
 #define SRGB_DXT1_(impl)                impl(/* n/a */, 1,   1,    SRGB_DXT1,              BC1_RGBA_SRGB_BLOCK,      BC1_RGBA_sRGB,         /* n/a */,             COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT, /* n/a */   )
 #define SRGB_DXT3_(impl)                impl(/* n/a */, 1,   1,    SRGB_DXT3,              BC2_SRGB_BLOCK,           BC2_RGBA_sRGB,         /* n/a */,             COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT, /* n/a */   )
 #define SRGB_DXT5_(impl)                impl(/* n/a */, 1,   1,    SRGB_DXT5,              BC3_SRGB_BLOCK,           BC3_RGBA_sRGB,         /* n/a */,             COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT, /* n/a */   )
@@ -210,6 +214,10 @@ enum class DataFormat : uint8_t {
   SNORM_DXT1_(impl) \
   SNORM_DXT3_(impl) \
   SNORM_DXT5_(impl) \
+  UNORM_BC4_(impl) \
+  UNORM_BC5_(impl) \
+  UNORM_BC7_(impl) \
+  SRGB_BC7_(impl) \
   SRGB_DXT1_(impl) \
   SRGB_DXT3_(impl) \
   SRGB_DXT5_(impl)

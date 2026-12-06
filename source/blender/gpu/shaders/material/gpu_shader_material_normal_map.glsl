@@ -38,15 +38,33 @@ void node_normal_map(
   outnormal = normalize(outnormal);
 }
 
+/* BC5 normal maps are marked with a negative blue channel by the texture
+ * sampling node. Reconstruct the encoded Z before the normal-space mapping. */
+void decode_bc5_normal(float3 &color)
+{
+  if (color.z > 0.0f) {
+    return;
+  }
+  /* Black padding / unused UV space is not a two-channel normal. */
+  if (color.x <= 1e-5f && color.y <= 1e-5f) {
+    return;
+  }
+  const float2 xy = color.xy * 2.0f - 1.0f;
+  const float z = sqrt(max(0.0f, 1.0f - dot(xy, xy)));
+  color.z = z * 0.5f + 0.5f;
+}
+
 [[node]]
 void color_to_normal_new_shading(float3 color, float3 &normal)
 {
+  decode_bc5_normal(color);
   normal = float3(2.0f) * color - float3(1.0f);
 }
 
 [[node]]
 void color_to_blender_normal_new_shading(float3 color, float3 &normal)
 {
+  decode_bc5_normal(color);
   normal = float3(2.0f, -2.0f, -2.0f) * color - float3(1.0f);
 }
 

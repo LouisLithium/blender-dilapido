@@ -622,6 +622,18 @@ gpu::TextureFormat IMB_gpu_get_texture_format(const ImBuf *ibuf,
                                               bool high_bitdepth,
                                               bool use_grayscale);
 
+/* Number of bytes per pixel for the texture format that would be used for this ImBuf. */
+size_t IMB_gpu_get_texture_format_size(const ImBuf *ibuf,
+                                       bool high_bitdepth,
+                                       bool use_grayscale);
+
+/* Block-compressed encoders used by the streaming cache. The input is tightly
+ * packed RGBA8. The output is a mip level of 4x4 BC1/BC5 blocks. */
+size_t IMB_compress_bc1(const uint8_t *rgba, int width, int height, uint8_t *out);
+size_t IMB_compress_bc4(const uint8_t *rgba, int width, int height, uint8_t *out);
+size_t IMB_compress_bc5(const uint8_t *rgba, int width, int height, uint8_t *out);
+size_t IMB_compress_bc7(const uint8_t *rgba, int width, int height, uint8_t *out);
+
 bool IMB_gpu_get_compressed_format(const ImBuf *ibuf, gpu::TextureFormat *r_texture_format);
 
 /**

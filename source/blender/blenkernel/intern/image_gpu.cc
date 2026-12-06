@@ -9,6 +9,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_boxpack_2d.h"
+#include "BLI_fileops.h"
 #include "BLI_linklist.h"
 #include "BLI_listbase.h"
 #include "BLI_math_base.hh"
@@ -46,12 +47,15 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -173,6 +177,54 @@ static int compare_packtile(const void *a, const void *b)
   return tile_a->pack_score < tile_b->pack_score;
 }
 
+/* Full compressed mip chain, independent of the requested viewport/final LOD.
+ * Keeping the chain from mip 0 lets every LOD share one cache entry and one
+ * worker job. */
+struct CompressedMipChain {
+  gpu::TextureFormat format = gpu::TextureFormat::Invalid;
+  int width = 0;
+  int height = 0;
+  int mip_count = 0;
+  std::vector<int64_t> mip_offsets;
+  std::vector<uchar> data;
+  std::string colorspace;
+  uint64_t last_used = 0;
+};
+
+struct StreamingMipResult {
+  ImBuf *image = nullptr;
+  int image_lod = -1;
+  std::string colorspace;
+  std::shared_ptr<CompressedMipChain> compressed;
+};
+
+static gpu::TextureFormat image_streaming_compression_format(const Image &image);
+static bool image_streaming_imbuf_is_opaque(const ImBuf &ibuf);
+static void image_streaming_trace(const char *tag,
+                                  const Image &image,
+                                  const gpu::Texture *texture,
+                                  int lod,
+                                  int requested_lod);
+static bool image_streaming_prefetch(const std::string &tx_path,
+                                     int lod,
+                                     gpu::TextureFormat format);
+static bool image_streaming_prefetch_ready(const std::string &tx_path,
+                                           int lod,
+                                           gpu::TextureFormat format);
+static bool image_streaming_prefetch_tiles(Image *image,
+                                           int lod,
+                                           gpu::TextureFormat format);
+static bool image_streaming_prefetch_take(const std::string &tx_path,
+                                          int lod,
+                                          gpu::TextureFormat format,
+                                          StreamingMipResult &r_result);
+static StreamingMipResult image_streaming_prefetch_wait(const std::string &tx_path,
+                                                        int lod,
+                                                        gpu::TextureFormat format);
+static StreamingMipResult image_streaming_prefetch_job(const std::string &tx_path,
+                                                       int lod,
+                                                       gpu::TextureFormat format);
+
 /* Per-tile source for UDIM streaming: prefer the tile's own `.tx` mip, then a
  * scaled tile ImBuf, then the full-resolution tile. */
 struct TileStreamSource {
@@ -249,44 +301,253 @@ static void gpu_texture_tile_source_free(Image *ima, TileStreamSource &src)
   src = {};
 }
 
-static gpu::Texture *gpu_texture_create_tile_array(Image *ima, ImBuf *main_ibuf, int lod)
+static gpu::Texture *gpu_texture_create_tile_array(Image *ima,
+                                                   ImBuf *main_ibuf,
+                                                   int lod,
+                                                   bool wait_for_tiles,
+                                                   gpu::TextureFormat compression_format,
+                                                   size_t *r_bytes_per_texel,
+                                                   int64_t *r_texture_bytes)
 {
-  int arraywidth = 0, arrayheight = 0;
-  ListBaseT<FixedSizeBoxPack> boxes = {nullptr};
-
-  bool all_grayscale = true;
-
-  for (ImageTile &tile : ima->tiles) {
-    TileStreamSource src = gpu_texture_tile_source(ima, tile, lod);
-    ImBuf *ibuf = src.ibuf;
-
-    if (ibuf) {
-      PackTile *packtile = MEM_new_zeroed<PackTile>(__func__);
-      packtile->tile = &tile;
-      packtile->boxpack.w = ibuf->x;
-      packtile->boxpack.h = ibuf->y;
-
-      if (is_over_resolution_limit(packtile->boxpack.w, packtile->boxpack.h)) {
-        packtile->boxpack.w = smaller_power_of_2_limit(packtile->boxpack.w);
-        packtile->boxpack.h = smaller_power_of_2_limit(packtile->boxpack.h);
-      }
-      arraywidth = max_ii(arraywidth, packtile->boxpack.w);
-      arrayheight = max_ii(arrayheight, packtile->boxpack.h);
-
-      /* We sort the tiles by decreasing size, with an additional penalty term
-       * for high aspect ratios. This improves packing efficiency. */
-      float w = packtile->boxpack.w, h = packtile->boxpack.h;
-      packtile->pack_score = max_ff(w, h) / min_ff(w, h) * w * h;
-
-      BLI_addtail(&boxes, packtile);
-      if (ibuf->color_mode != ImColorMode::BW) {
-        all_grayscale = false;
-      }
-    }
-    gpu_texture_tile_source_free(ima, src);
+  if (r_bytes_per_texel != nullptr) {
+    *r_bytes_per_texel = 4;
+  }
+  if (r_texture_bytes != nullptr) {
+    *r_texture_bytes = 0;
   }
 
-  BLI_assert(arraywidth > 0 && arrayheight > 0);
+  struct TileEntry {
+    ImageTile *tile;
+    std::string tx_path;
+  };
+  std::vector<TileEntry> entries;
+  for (ImageTile &tile : ima->tiles) {
+    TileEntry entry;
+    entry.tile = &tile;
+    if (lod > 0 || compression_format != gpu::TextureFormat::Invalid) {
+      ImageUser iuser;
+      BKE_imageuser_default(&iuser);
+      iuser.tile = tile.tile_number;
+      entry.tx_path = image_streaming_tx_path(*ima, &iuser);
+    }
+    entries.push_back(std::move(entry));
+  }
+
+  if (compression_format != gpu::TextureFormat::Invalid) {
+    bool retry_later = false;
+    gpu::Texture *texture = [&]() -> gpu::Texture * {
+      image_streaming_prefetch_tiles(ima, lod, compression_format);
+      std::vector<std::shared_ptr<CompressedMipChain>> chains(entries.size());
+      int tile_w = -1;
+      int tile_h = -1;
+      int common_mips = INT_MAX;
+      for (size_t i = 0; i < entries.size(); i++) {
+        TileEntry &entry = entries[i];
+        if (entry.tx_path.empty()) {
+          /* No .tx cache for this tile: the uncompressed packer below can still
+           * build the array from the source image. */
+          return nullptr;
+        }
+        StreamingMipResult prefetched;
+        bool have = image_streaming_prefetch_take(
+            entry.tx_path, lod, compression_format, prefetched);
+        if (!have) {
+          image_streaming_prefetch(entry.tx_path, lod, compression_format);
+          if (!wait_for_tiles) {
+            retry_later = true;
+            return nullptr;
+          }
+          prefetched = image_streaming_prefetch_wait(
+              entry.tx_path, lod, compression_format);
+        }
+        if (prefetched.compressed == nullptr && wait_for_tiles) {
+          /* More tiles than the prefetch pool can hold: build this chain on the
+           * caller thread. Large UDIMs only pay this for the overflow tiles. */
+          prefetched = image_streaming_prefetch_job(entry.tx_path, lod, compression_format);
+        }
+        if (prefetched.compressed == nullptr ||
+            prefetched.compressed->format != compression_format ||
+            prefetched.compressed->mip_count <= lod)
+        {
+          /* Compression is not possible for this tile (non-power-of-two source,
+           * decode failure, ...). Fall back to the uncompressed packer. */
+          return nullptr;
+        }
+        const auto &chain = prefetched.compressed;
+        const int chain_w = max_ii(1, chain->width >> lod);
+        const int chain_h = max_ii(1, chain->height >> lod);
+        if ((tile_w >= 0 && (tile_w != chain_w || tile_h != chain_h))) {
+          /* A compressed 2D array needs one common size for every layer. */
+          return nullptr;
+        }
+        tile_w = chain_w;
+        tile_h = chain_h;
+        common_mips = min_ii(common_mips, chain->mip_count - lod);
+        chains[i] = chain;
+      }
+      if (tile_w <= 0 || tile_h <= 0 || common_mips <= 0) {
+        return nullptr;
+      }
+
+      std::vector<uchar> data;
+      for (int mip = 0; mip < common_mips; mip++) {
+        for (const auto &chain : chains) {
+          const int chain_mip = lod + mip;
+          const int64_t offset = chain->mip_offsets[chain_mip];
+          const int64_t next = (chain_mip + 1 < chain->mip_count) ?
+                                   chain->mip_offsets[chain_mip + 1] :
+                                   int64_t(chain->data.size());
+          data.insert(data.end(),
+                      chain->data.begin() + offset,
+                      chain->data.begin() + next);
+        }
+      }
+
+      gpu::Texture *result = GPU_texture_create_compressed_2d_array(ima->id.name + 2,
+                                                                    tile_w,
+                                                                    tile_h,
+                                                                    int(entries.size()),
+                                                                    common_mips,
+                                                                    compression_format,
+                                                                    GPU_TEXTURE_USAGE_SHADER_READ,
+                                                                    data.data());
+      if (result == nullptr) {
+        return nullptr;
+      }
+      if (compression_format == gpu::TextureFormat::UNORM_BC4) {
+        GPU_texture_swizzle_set(result, "rrra");
+      }
+      for (size_t i = 0; i < entries.size(); i++) {
+        ImageTile_Runtime *runtime = &entries[i].tile->runtime;
+        runtime->tilearray_layer = int(i);
+        runtime->tilearray_offset[0] = 0;
+        runtime->tilearray_offset[1] = 0;
+        runtime->tilearray_size[0] = tile_w;
+        runtime->tilearray_size[1] = tile_h;
+      }
+      if (r_texture_bytes != nullptr) {
+        *r_texture_bytes = int64_t(data.size());
+      }
+      image_streaming_trace("LOAD_BC_ARRAY", *ima, result, lod, lod);
+      return result;
+    }();
+
+    if (texture != nullptr) {
+      return texture;
+    }
+    if (retry_later) {
+      return nullptr;
+    }
+    /* Fall through to the uncompressed tile packer. */
+  }
+
+  /* Kick off async .tx mip decodes for every tile. The worker threads decode in
+   * the background; only the final pass (or the front viewport buffer) waits for
+   * them. The back buffer skips this frame when decodes are still in flight.
+   * Tiles that cannot be queued because the prefetch pool is full are decoded
+   * synchronously below, which also avoids a deadlock when a UDIM image has more
+   * tiles than the pool can hold. */
+  bool all_ready = true;
+  for (const TileEntry &entry : entries) {
+    if (entry.tx_path.empty()) {
+      continue;
+    }
+    if (!image_streaming_prefetch(entry.tx_path, lod, gpu::TextureFormat::Invalid)) {
+      continue;
+    }
+    if (!image_streaming_prefetch_ready(entry.tx_path, lod, gpu::TextureFormat::Invalid)) {
+      all_ready = false;
+    }
+  }
+  if (!all_ready && !wait_for_tiles) {
+    /* Decodes are still in flight. Leave the texture unloaded so the caller
+     * retries on a later frame/pass instead of stalling the render thread. */
+    return nullptr;
+  }
+
+  /* Collect one source per tile, reusing the async result. The old code decoded
+   * every tile twice: once for packing and once for upload. */
+  std::vector<TileStreamSource> sources(entries.size());
+  for (size_t i = 0; i < entries.size(); i++) {
+    TileEntry &entry = entries[i];
+    TileStreamSource &src = sources[i];
+    if (lod > 0 && !entry.tx_path.empty()) {
+      StreamingMipResult prefetched;
+      bool have = image_streaming_prefetch_take(
+          entry.tx_path, lod, gpu::TextureFormat::Invalid, prefetched);
+      if (!have) {
+        /* We only reach this point when blocking is intended: the front buffer,
+         * the final pass, or a full prefetch pool that needs draining. */
+        prefetched = image_streaming_prefetch_wait(
+            entry.tx_path, lod, gpu::TextureFormat::Invalid);
+        have = prefetched.image != nullptr;
+      }
+      if (have && prefetched.image != nullptr) {
+        ImBuf *tx = prefetched.image;
+        const char *colorspace = ima->colorspace_settings.name;
+        if (STREQ(prefetched.colorspace.c_str(), "scene_linear_srgb")) {
+          colorspace = "sRGB";
+        }
+        else if (STREQ(prefetched.colorspace.c_str(), "scene_linear")) {
+          colorspace = "Linear Rec.709";
+        }
+        else if (STREQ(prefetched.colorspace.c_str(), "data")) {
+          colorspace = "Non-Color";
+        }
+        if (tx->float_data()) {
+          IMB_colormanagement_assign_float_colorspace(tx, colorspace);
+        }
+        else {
+          IMB_colormanagement_assign_byte_colorspace(tx, colorspace);
+        }
+        src.ibuf = tx;
+        src.owned = true;
+        g_udim_tx_tiles.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    if (src.ibuf == nullptr) {
+      src = gpu_texture_tile_source(ima, *entry.tile, lod);
+    }
+  }
+
+  int arraywidth = 0, arrayheight = 0;
+  ListBaseT<FixedSizeBoxPack> boxes = {nullptr};
+  bool all_grayscale = true;
+
+  for (size_t i = 0; i < entries.size(); i++) {
+    ImBuf *ibuf = sources[i].ibuf;
+    if (ibuf == nullptr) {
+      continue;
+    }
+    PackTile *packtile = MEM_new_zeroed<PackTile>(__func__);
+    packtile->tile = entries[i].tile;
+    packtile->boxpack.w = ibuf->x;
+    packtile->boxpack.h = ibuf->y;
+
+    if (is_over_resolution_limit(packtile->boxpack.w, packtile->boxpack.h)) {
+      packtile->boxpack.w = smaller_power_of_2_limit(packtile->boxpack.w);
+      packtile->boxpack.h = smaller_power_of_2_limit(packtile->boxpack.h);
+    }
+    arraywidth = max_ii(arraywidth, packtile->boxpack.w);
+    arrayheight = max_ii(arrayheight, packtile->boxpack.h);
+
+    /* We sort the tiles by decreasing size, with an additional penalty term
+     * for high aspect ratios. This improves packing efficiency. */
+    float w = packtile->boxpack.w, h = packtile->boxpack.h;
+    packtile->pack_score = max_ff(w, h) / min_ff(w, h) * w * h;
+
+    BLI_addtail(&boxes, packtile);
+    if (ibuf->color_mode != ImColorMode::BW) {
+      all_grayscale = false;
+    }
+  }
+
+  if (arraywidth <= 0 || arrayheight <= 0) {
+    for (TileStreamSource &src : sources) {
+      gpu_texture_tile_source_free(ima, src);
+    }
+    return nullptr;
+  }
 
   BLI_listbase_sort(&boxes, compare_packtile);
   int arraylayers = 0;
@@ -316,6 +577,11 @@ static gpu::Texture *gpu_texture_create_tile_array(Image *ima, ImBuf *main_ibuf,
 
   const bool use_high_bitdepth = (ima->flag & IMA_HIGH_BITDEPTH);
   const bool use_grayscale = all_grayscale;
+  if (r_bytes_per_texel != nullptr && main_ibuf != nullptr) {
+    /* Match the format used by IMB_touch_gpu_texture() for the array. */
+    *r_bytes_per_texel = IMB_gpu_get_texture_format_size(
+        main_ibuf, use_high_bitdepth, use_grayscale);
+  }
   /* Create Texture without content. */
   gpu::Texture *tex = IMB_touch_gpu_texture(ima->id.name + 2,
                                             main_ibuf,
@@ -324,9 +590,16 @@ static gpu::Texture *gpu_texture_create_tile_array(Image *ima, ImBuf *main_ibuf,
                                             arraylayers,
                                             use_high_bitdepth,
                                             use_grayscale);
+  if (tex == nullptr) {
+    for (TileStreamSource &src : sources) {
+      gpu_texture_tile_source_free(ima, src);
+    }
+    return nullptr;
+  }
 
   /* Upload each tile one by one. */
-  for (ImageTile &tile : ima->tiles) {
+  for (size_t i = 0; i < entries.size(); i++) {
+    ImageTile &tile = *entries[i].tile;
     const ImageTile_Runtime *tile_runtime = &tile.runtime;
     const int tilelayer = tile_runtime->tilearray_layer;
     const int *tileoffset = tile_runtime->tilearray_offset;
@@ -336,10 +609,8 @@ static gpu::Texture *gpu_texture_create_tile_array(Image *ima, ImBuf *main_ibuf,
       continue;
     }
 
-    TileStreamSource src = gpu_texture_tile_source(ima, tile, lod);
-    ImBuf *ibuf = src.ibuf;
-
-    if (ibuf) {
+    ImBuf *ibuf = sources[i].ibuf;
+    if (ibuf != nullptr) {
       const bool store_premultiplied = BKE_image_has_gpu_texture_premultiplied_alpha(ima, ibuf);
       IMB_update_gpu_texture_sub(tex,
                                  ibuf,
@@ -350,7 +621,9 @@ static gpu::Texture *gpu_texture_create_tile_array(Image *ima, ImBuf *main_ibuf,
                                  use_grayscale,
                                  store_premultiplied);
     }
+  }
 
+  for (TileStreamSource &src : sources) {
     gpu_texture_tile_source_free(ima, src);
   }
 
@@ -536,6 +809,11 @@ static std::atomic<int> g_viewport_swap_count{0};
 static std::atomic<int> g_viewport_progressive_frames{0};
 static std::atomic<bool> g_viewport_progressive{false};
 static std::atomic<bool> g_viewport_frame_work{false};
+/* Prefer coarsening over refinement when both are queued. Pulling the camera
+ * away should release VRAM before spending the frame's single back-buffer slot
+ * on higher-resolution textures. */
+static std::atomic<bool> g_viewport_coarsen_priority{false};
+static std::atomic<bool> g_viewport_coarsen_requested{false};
 
 /* Textures that were swapped out of the front slot. They must stay alive until
  * no in-flight frame references them; three frames later, at a frame boundary,
@@ -667,6 +945,13 @@ void BKE_image_texture_streaming_begin_viewport_frame(bool interactive)
     }
   }
 
+  /* Only images that were actually processed last frame can request priority.
+   * Scanning pending flags would let an image that left the view (and is no
+   * longer synced) block refinement indefinitely. */
+  g_viewport_coarsen_priority.store(
+      g_viewport_coarsen_requested.exchange(false, std::memory_order_relaxed),
+      std::memory_order_relaxed);
+
   /* Destroy retired textures only after they have survived a few frames. At
    * this point the previous frames are submitted; a GPU finish makes the
    * destruction safe. */
@@ -785,6 +1070,93 @@ static bool image_streaming_dynamic_enabled()
     enabled = (env != nullptr && std::atoi(env) != 0) ? 1 : 0;
   }
   return enabled == 1;
+}
+
+/* Block compression is controlled by the scene settings. The environment
+ * variables remain as development overrides. */
+static std::atomic<bool> g_texture_compression_enabled{true};
+static std::atomic<bool> g_texture_compression_normal_enabled{true};
+static std::atomic<bool> g_texture_compression_data_enabled{true};
+
+void BKE_image_texture_streaming_set_compression(bool color, bool normals, bool data)
+{
+  const bool color_changed = g_texture_compression_enabled.exchange(
+                                 color, std::memory_order_relaxed) != color;
+  const bool normal_changed = g_texture_compression_normal_enabled.exchange(
+                                  normals, std::memory_order_relaxed) != normals;
+  const bool data_changed = g_texture_compression_data_enabled.exchange(
+                                data, std::memory_order_relaxed) != data;
+  if (color_changed || normal_changed || data_changed) {
+    /* Force final renders to recreate their image textures. Existing viewport
+     * textures keep their current format until their next LOD reload. */
+    g_texture_resolution_gen.fetch_add(1, std::memory_order_relaxed);
+    BKE_image_texture_streaming_clear_prefetch();
+  }
+}
+
+static bool image_streaming_bc_enabled()
+{
+  const char *env = std::getenv("BLENDER_TEX_STREAM_BC");
+  if (env != nullptr) {
+    return std::atoi(env) != 0;
+  }
+  return g_texture_compression_enabled.load(std::memory_order_relaxed);
+}
+
+static bool image_streaming_bc5_enabled()
+{
+  const char *env = std::getenv("BLENDER_TEX_STREAM_BC5");
+  if (env != nullptr) {
+    return std::atoi(env) != 0;
+  }
+  return g_texture_compression_normal_enabled.load(std::memory_order_relaxed);
+}
+
+static bool image_streaming_bc4_enabled()
+{
+  const char *env = std::getenv("BLENDER_TEX_STREAM_BC4");
+  if (env != nullptr) {
+    return std::atoi(env) != 0;
+  }
+  return g_texture_compression_data_enabled.load(std::memory_order_relaxed);
+}
+
+static bool image_streaming_name_is_normal(const Image &image)
+{
+  const std::string name = image.id.name + 2;
+  return name.find("Normal") != std::string::npos ||
+         name.find("normal") != std::string::npos;
+}
+
+/* Format requested for this image before the base mip is decoded. BC1 opacity
+ * is validated by the worker; a non-opaque source falls back to uncompressed. */
+static gpu::TextureFormat image_streaming_compression_format(const Image &image)
+{
+  if (!image_streaming_bc_enabled()) {
+    return gpu::TextureFormat::Invalid;
+  }
+  if (image_streaming_name_is_normal(image)) {
+    return (image_streaming_bc5_enabled() &&
+            STREQ(image.colorspace_settings.name, "Non-Color")) ?
+               gpu::TextureFormat::UNORM_BC5 :
+               gpu::TextureFormat::Invalid;
+  }
+  if (STREQ(image.colorspace_settings.name, "Non-Color")) {
+    /* Single-channel metal/roughness/mask data. The worker verifies that the
+     * base mip is actually BW; 3-channel data stays uncompressed. */
+    return image_streaming_bc4_enabled() ? gpu::TextureFormat::UNORM_BC4 :
+                                           gpu::TextureFormat::Invalid;
+  }
+  if (STREQ(image.colorspace_settings.name, "sRGB")) {
+    /* UDIM arrays share one format across layers, so use BC7 directly to keep
+     * alpha. 2D textures start with the cheaper BC1 candidate and the worker
+     * switches to BC7 only when the base mip has alpha. */
+    if (image.source == IMA_SRC_TILED) {
+      return gpu::TextureFormat::SRGB_BC7;
+    }
+    return gpu::TextureFormat::SRGB_DXT1;
+  }
+  return gpu::TextureFormat::Invalid;
 }
 
 /* `.tx` caches are used whenever streaming is enabled, unless explicitly
@@ -1003,11 +1375,6 @@ void BKE_image_texture_streaming_reset_density()
 /* Decoding a single mip from the tiled cache is the expensive part of texture
  * streaming. It is done on worker threads and the resulting ImBuf is handed to
  * the GPU upload path on the render thread. */
-struct StreamingMipResult {
-  ImBuf *image = nullptr;
-  std::string colorspace;
-};
-
 struct StreamingPrefetch {
   std::future<StreamingMipResult> future;
 };
@@ -1020,52 +1387,639 @@ static std::atomic<bool> g_stream_final_pass{false};
  * requests fall back to the deterministic synchronous path. */
 static constexpr size_t MAX_PREFETCH_JOBS = 32;
 
-static std::string image_streaming_prefetch_key(const std::string &tx_path, int lod)
+/* Compressed mip chain cache. The chain always starts at mip 0 so all LODs
+ * share one entry. The in-memory cache is bounded; the disk cache lives next
+ * to the .tx cache and persists between sessions. */
+static std::mutex g_bc_cache_mutex;
+static std::map<std::string, std::shared_ptr<CompressedMipChain>> g_bc_cache;
+static std::map<std::string, gpu::TextureFormat> g_bc_decisions;
+static int64_t g_bc_cache_bytes = 0;
+static constexpr int64_t BC_CACHE_MAX_BYTES = 512LL * 1024 * 1024;
+static std::atomic<uint64_t> g_bc_cache_clock{1};
+
+static std::string image_streaming_bc_decision_key(const std::string &tx_path,
+                                                    gpu::TextureFormat candidate)
 {
+  return tx_path + "|" + std::to_string(int(candidate));
+}
+
+static std::optional<gpu::TextureFormat> image_streaming_bc_decision_get(
+    const std::string &tx_path, gpu::TextureFormat candidate)
+{
+  const std::string key = image_streaming_bc_decision_key(tx_path, candidate);
+  std::scoped_lock lock(g_bc_cache_mutex);
+  auto iter = g_bc_decisions.find(key);
+  if (iter == g_bc_decisions.end()) {
+    return std::nullopt;
+  }
+  return iter->second;
+}
+
+static void image_streaming_bc_decision_set(const std::string &tx_path,
+                                            gpu::TextureFormat candidate,
+                                            gpu::TextureFormat format)
+{
+  const std::string key = image_streaming_bc_decision_key(tx_path, candidate);
+  std::scoped_lock lock(g_bc_cache_mutex);
+  g_bc_decisions[key] = format;
+}
+
+struct BcCacheHeader {
+  char magic[4];
+  uint32_t version;
+  uint32_t format;
+  int32_t width;
+  int32_t height;
+  int32_t mip_count;
+  int32_t reserved;
+  int64_t source_size;
+  int64_t source_mtime;
+  uint32_t colorspace_size;
+  uint32_t reserved2;
+};
+
+static constexpr uint32_t BC_CACHE_VERSION = 2;
+
+static std::string image_streaming_prefetch_key(const std::string &tx_path,
+                                                int lod,
+                                                gpu::TextureFormat format)
+{
+  if (format != gpu::TextureFormat::Invalid) {
+    /* One full-chain job serves every requested LOD. */
+    return tx_path + "|bc" + std::to_string(int(format));
+  }
   return tx_path + "|" + std::to_string(lod);
 }
 
-static void image_streaming_prefetch(const std::string &tx_path, int lod)
+static std::string image_streaming_bc_memory_key(const std::string &tx_path,
+                                                 gpu::TextureFormat format)
 {
-  if (tx_path.empty()) {
-    return;
-  }
-  const std::string key = image_streaming_prefetch_key(tx_path, lod);
-  std::scoped_lock lock(g_prefetch_mutex);
-  if (g_prefetch.find(key) != g_prefetch.end()) {
-    return;
-  }
-  if (g_prefetch.size() >= MAX_PREFETCH_JOBS) {
-    return;
-  }
-  auto entry = std::make_shared<StreamingPrefetch>();
-  entry->future = std::async(std::launch::async, [tx_path, lod]() -> StreamingMipResult {
-    StreamingMipResult result;
-    char colorspace[64];
-    colorspace[0] = '\0';
-    /* OIIO/ImBuf decoding is not re-entrant across threads for the same
-     * process state, so serialize the actual decode while keeping the render
-     * thread free. Multiple jobs are still queued asynchronously. */
-    std::scoped_lock decode_lock(g_prefetch_decode_mutex);
-    result.image = IMB_load_tx_mip(
-        tx_path.c_str(), lod, ImBufFlags::UninitializedPixels, colorspace, sizeof(colorspace));
-    result.colorspace = colorspace;
-    return result;
-  });
-  g_prefetch[key] = entry;
-  g_stream_counters.prefetch_jobs.fetch_add(1, std::memory_order_relaxed);
+  return tx_path + "|bc" + std::to_string(int(format));
 }
 
-static bool image_streaming_prefetch_ready(const std::string &tx_path, int lod)
+static bool image_streaming_source_stamp(const std::string &tx_path,
+                                         int64_t *r_size,
+                                         int64_t *r_mtime)
+{
+  BLI_stat_t st;
+  if (BLI_stat(tx_path.c_str(), &st) != 0) {
+    return false;
+  }
+  *r_size = int64_t(st.st_size);
+  *r_mtime = int64_t(st.st_mtime);
+  return true;
+}
+
+static std::string image_streaming_bc_disk_path(const std::string &tx_path,
+                                                gpu::TextureFormat format)
+{
+  char dir[FILE_MAX];
+  char base[FILE_MAXFILE];
+  BLI_path_split_dir_part(tx_path.c_str(), dir, sizeof(dir));
+  BLI_path_split_file_part(tx_path.c_str(), base, sizeof(base));
+  char cache_dir[FILE_MAX];
+  BLI_path_join(cache_dir, sizeof(cache_dir), dir, "bc_cache");
+  BLI_dir_create_recursive(cache_dir);
+  const char *suffix = ".bc1.bc";
+  if (format == gpu::TextureFormat::UNORM_BC5) {
+    suffix = ".bc5.bc";
+  }
+  else if (format == gpu::TextureFormat::UNORM_BC4) {
+    suffix = ".bc4.bc";
+  }
+  else if (ELEM(format, gpu::TextureFormat::UNORM_BC7, gpu::TextureFormat::SRGB_BC7)) {
+    suffix = ".bc7.bc";
+  }
+  char cache_path[FILE_MAX];
+  BLI_path_join(cache_path, sizeof(cache_path), cache_dir, (std::string(base) + suffix).c_str());
+  return cache_path;
+}
+
+static ImBuf *image_streaming_load_tx_mip(const std::string &tx_path,
+                                          int mip,
+                                          std::string *r_colorspace)
+{
+  char colorspace[64];
+  colorspace[0] = '\0';
+  ImBuf *ibuf;
+  {
+    /* OIIO/ImBuf decoding is not re-entrant across threads for the same process
+     * state. Serialize only the decode; compression runs outside the lock. */
+    std::scoped_lock decode_lock(g_prefetch_decode_mutex);
+    ibuf = IMB_load_tx_mip(
+        tx_path.c_str(), mip, ImBufFlags::UninitializedPixels, colorspace, sizeof(colorspace));
+  }
+  if (r_colorspace != nullptr) {
+    *r_colorspace = colorspace;
+  }
+  return ibuf;
+}
+
+static std::shared_ptr<CompressedMipChain> image_streaming_bc_cache_memory_get(
+    const std::string &tx_path, gpu::TextureFormat format)
+{
+  const std::string key = image_streaming_bc_memory_key(tx_path, format);
+  std::scoped_lock lock(g_bc_cache_mutex);
+  auto iter = g_bc_cache.find(key);
+  if (iter == g_bc_cache.end()) {
+    return nullptr;
+  }
+  iter->second->last_used = g_bc_cache_clock.fetch_add(1, std::memory_order_relaxed);
+  return iter->second;
+}
+
+static void image_streaming_bc_cache_memory_insert(const std::string &tx_path,
+                                                   gpu::TextureFormat format,
+                                                   std::shared_ptr<CompressedMipChain> chain)
+{
+  if (chain == nullptr || int64_t(chain->data.size()) > BC_CACHE_MAX_BYTES) {
+    return;
+  }
+  const std::string key = image_streaming_bc_memory_key(tx_path, format);
+  std::scoped_lock lock(g_bc_cache_mutex);
+  if (g_bc_cache.find(key) != g_bc_cache.end()) {
+    return;
+  }
+  chain->last_used = g_bc_cache_clock.fetch_add(1, std::memory_order_relaxed);
+  g_bc_cache[key] = chain;
+  g_bc_cache_bytes += int64_t(chain->data.size());
+
+  while (g_bc_cache_bytes > BC_CACHE_MAX_BYTES) {
+    auto oldest = g_bc_cache.end();
+    for (auto iter = g_bc_cache.begin(); iter != g_bc_cache.end(); ++iter) {
+      if (iter->first == key) {
+        continue;
+      }
+      if (oldest == g_bc_cache.end() || iter->second->last_used < oldest->second->last_used) {
+        oldest = iter;
+      }
+    }
+    if (oldest == g_bc_cache.end()) {
+      break;
+    }
+    g_bc_cache_bytes -= int64_t(oldest->second->data.size());
+    g_bc_cache.erase(oldest);
+  }
+}
+
+static std::shared_ptr<CompressedMipChain> image_streaming_bc_cache_disk_read(
+    const std::string &tx_path, gpu::TextureFormat format)
+{
+  int64_t source_size;
+  int64_t source_mtime;
+  if (!image_streaming_source_stamp(tx_path, &source_size, &source_mtime)) {
+    return nullptr;
+  }
+  const std::string path = image_streaming_bc_disk_path(tx_path, format);
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return nullptr;
+  }
+  BcCacheHeader header;
+  in.read(reinterpret_cast<char *>(&header), sizeof(header));
+  if (!in || std::memcmp(header.magic, "BCCH", 4) != 0 ||
+      header.version != BC_CACHE_VERSION || header.format != uint32_t(format) ||
+      header.source_size != source_size || header.source_mtime != source_mtime ||
+      header.width <= 0 || header.height <= 0 || header.mip_count <= 0 ||
+      header.mip_count > 32 || header.colorspace_size > 128)
+  {
+    return nullptr;
+  }
+  std::string colorspace(header.colorspace_size, '\0');
+  if (!colorspace.empty() &&
+      !in.read(colorspace.data(), std::streamsize(colorspace.size())))
+  {
+    return nullptr;
+  }
+
+  auto chain = std::make_shared<CompressedMipChain>();
+  chain->format = format;
+  chain->width = header.width;
+  chain->height = header.height;
+  chain->mip_count = header.mip_count;
+  chain->colorspace = colorspace;
+  const bool is_bc1 = ELEM(format, gpu::TextureFormat::SRGB_DXT1, gpu::TextureFormat::SNORM_DXT1);
+  const bool is_bc4 = format == gpu::TextureFormat::UNORM_BC4;
+  const size_t block_size = (is_bc1 || is_bc4) ? 8 : 16;
+  chain->mip_offsets.reserve(header.mip_count);
+  chain->data.reserve(size_t(header.mip_count) * 1024 * 1024);
+
+  for (int mip = 0; mip < header.mip_count; mip++) {
+    int32_t width;
+    int32_t height;
+    int64_t bytes;
+    in.read(reinterpret_cast<char *>(&width), sizeof(width));
+    in.read(reinterpret_cast<char *>(&height), sizeof(height));
+    in.read(reinterpret_cast<char *>(&bytes), sizeof(bytes));
+    if (!in || width <= 0 || height <= 0 || bytes <= 0) {
+      return nullptr;
+    }
+    const int64_t expected = int64_t((width + 3) / 4) * int64_t((height + 3) / 4) *
+                             int64_t(block_size);
+    if (bytes != expected) {
+      return nullptr;
+    }
+    const size_t offset = chain->data.size();
+    chain->mip_offsets.push_back(int64_t(offset));
+    chain->data.resize(offset + size_t(bytes));
+    if (!in.read(reinterpret_cast<char *>(chain->data.data() + offset), std::streamsize(bytes))) {
+      return nullptr;
+    }
+  }
+  return chain;
+}
+
+static void image_streaming_bc_cache_disk_write(const std::string &tx_path,
+                                                gpu::TextureFormat format,
+                                                const CompressedMipChain &chain)
+{
+  int64_t source_size;
+  int64_t source_mtime;
+  if (!image_streaming_source_stamp(tx_path, &source_size, &source_mtime)) {
+    return;
+  }
+  const std::string path = image_streaming_bc_disk_path(tx_path, format);
+  const std::string tmp_path = path + ".tmp";
+  std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+  if (!out) {
+    return;
+  }
+  BcCacheHeader header = {};
+  std::memcpy(header.magic, "BCCH", 4);
+  header.version = BC_CACHE_VERSION;
+  header.format = uint32_t(format);
+  header.width = chain.width;
+  header.height = chain.height;
+  header.mip_count = chain.mip_count;
+  header.source_size = source_size;
+  header.source_mtime = source_mtime;
+  header.colorspace_size = uint32_t(chain.colorspace.size());
+  out.write(reinterpret_cast<const char *>(&header), sizeof(header));
+  if (!chain.colorspace.empty()) {
+    out.write(chain.colorspace.data(), std::streamsize(chain.colorspace.size()));
+  }
+  for (int mip = 0; mip < chain.mip_count; mip++) {
+    const int32_t width = max_ii(1, chain.width >> mip);
+    const int32_t height = max_ii(1, chain.height >> mip);
+    const int64_t offset = chain.mip_offsets[mip];
+    const int64_t next = (mip + 1 < chain.mip_count) ? chain.mip_offsets[mip + 1] :
+                                                        int64_t(chain.data.size());
+    const int64_t bytes = next - offset;
+    out.write(reinterpret_cast<const char *>(&width), sizeof(width));
+    out.write(reinterpret_cast<const char *>(&height), sizeof(height));
+    out.write(reinterpret_cast<const char *>(&bytes), sizeof(bytes));
+    out.write(reinterpret_cast<const char *>(chain.data.data() + offset), std::streamsize(bytes));
+  }
+  out.close();
+  if (out) {
+    BLI_rename_overwrite(tmp_path.c_str(), path.c_str());
+  }
+}
+
+static std::shared_ptr<CompressedMipChain> image_streaming_bc_cache_get(
+    const std::string &tx_path, gpu::TextureFormat format)
+{
+  auto chain = image_streaming_bc_cache_memory_get(tx_path, format);
+  if (chain != nullptr) {
+    return chain;
+  }
+  chain = image_streaming_bc_cache_disk_read(tx_path, format);
+  if (chain != nullptr) {
+    image_streaming_bc_cache_memory_insert(tx_path, format, chain);
+  }
+  return chain;
+}
+
+static std::shared_ptr<CompressedMipChain> image_streaming_build_compressed_chain(
+    const std::string &tx_path,
+    gpu::TextureFormat format,
+    ImBuf *base,
+    const std::string &colorspace)
+{
+  if (base == nullptr || base->byte_data() == nullptr) {
+    return nullptr;
+  }
+  const auto is_pot = [](int value) { return value > 0 && (value & (value - 1)) == 0; };
+  if (!is_pot(base->x) || !is_pot(base->y)) {
+    return nullptr;
+  }
+
+  const bool is_bc1 = ELEM(format, gpu::TextureFormat::SRGB_DXT1, gpu::TextureFormat::SNORM_DXT1);
+  const bool is_bc4 = format == gpu::TextureFormat::UNORM_BC4;
+  const bool is_bc7 = ELEM(format, gpu::TextureFormat::UNORM_BC7, gpu::TextureFormat::SRGB_BC7);
+  const int block_size = (is_bc1 || is_bc4) ? 8 : 16;
+  auto chain = std::make_shared<CompressedMipChain>();
+  chain->format = format;
+  chain->width = base->x;
+  chain->height = base->y;
+  chain->colorspace = colorspace;
+
+  ImBuf *mip_ibuf = base;
+  bool owned_mip = false;
+  std::vector<uchar> premultiplied;
+  for (int mip = 0;; mip++) {
+    if (mip != 0) {
+      mip_ibuf = image_streaming_load_tx_mip(tx_path, mip, nullptr);
+      if (mip_ibuf == nullptr || mip_ibuf->byte_data() == nullptr) {
+        break;
+      }
+      owned_mip = true;
+    }
+    const int width = mip_ibuf->x;
+    const int height = mip_ibuf->y;
+    const size_t block_bytes = size_t((width + 3) / 4) * size_t((height + 3) / 4) *
+                               size_t(block_size);
+    const size_t offset = chain->data.size();
+    chain->mip_offsets.push_back(int64_t(offset));
+    chain->data.resize(offset + block_bytes);
+    size_t written;
+    if (is_bc1) {
+      written = IMB_compress_bc1(
+          mip_ibuf->byte_data(), width, height, chain->data.data() + offset);
+    }
+    else if (is_bc4) {
+      written = IMB_compress_bc4(
+          mip_ibuf->byte_data(), width, height, chain->data.data() + offset);
+    }
+    else if (is_bc7) {
+      const uchar *rgba = mip_ibuf->byte_data();
+      /* The render path uploads .tx mips premultiplied (see
+       * IMB_colormanagement_imbuf_to_byte_texture). BC7 stores the sampled
+       * value directly, so premultiply here to keep the GPU result identical
+       * to the uncompressed upload. */
+      if (IMB_alpha_affects_rgb(mip_ibuf)) {
+        const size_t texels = size_t(width) * size_t(height);
+        premultiplied.resize(texels * 4);
+        for (size_t i = 0; i < texels; i++) {
+          const uchar a = rgba[i * 4 + 3];
+          premultiplied[i * 4 + 0] = uchar((uint(rgba[i * 4 + 0]) * a) >> 8);
+          premultiplied[i * 4 + 1] = uchar((uint(rgba[i * 4 + 1]) * a) >> 8);
+          premultiplied[i * 4 + 2] = uchar((uint(rgba[i * 4 + 2]) * a) >> 8);
+          premultiplied[i * 4 + 3] = a;
+        }
+        rgba = premultiplied.data();
+      }
+      written = IMB_compress_bc7(rgba, width, height, chain->data.data() + offset);
+    }
+    else {
+      written = IMB_compress_bc5(
+          mip_ibuf->byte_data(), width, height, chain->data.data() + offset);
+    }
+    if (written != block_bytes) {
+      if (owned_mip) {
+        IMB_freeImBuf(mip_ibuf);
+      }
+      return nullptr;
+    }
+    chain->mip_count++;
+    if (owned_mip) {
+      IMB_freeImBuf(mip_ibuf);
+      owned_mip = false;
+    }
+    if (width <= 1 || height <= 1) {
+      break;
+    }
+  }
+  if (chain->mip_count == 0) {
+    return nullptr;
+  }
+  return chain;
+}
+
+static StreamingMipResult image_streaming_prefetch_job(const std::string &tx_path,
+                                                       int lod,
+                                                       gpu::TextureFormat format)
+{
+  StreamingMipResult result;
+  if (format == gpu::TextureFormat::Invalid) {
+    result.image = image_streaming_load_tx_mip(tx_path, lod, &result.colorspace);
+    result.image_lod = lod;
+    return result;
+  }
+
+  /* BC1 and BC4 are candidates: the base mip decides whether alpha needs BC7
+   * or whether a "data" image is really single-channel. */
+  gpu::TextureFormat actual = format;
+  bool needs_base_inspection = false;
+  if (ELEM(format, gpu::TextureFormat::SRGB_DXT1, gpu::TextureFormat::UNORM_BC4)) {
+    const std::optional<gpu::TextureFormat> decision = image_streaming_bc_decision_get(
+        tx_path, format);
+    if (decision.has_value()) {
+      actual = *decision;
+    }
+    else {
+      needs_base_inspection = true;
+    }
+  }
+
+  if (actual != gpu::TextureFormat::Invalid) {
+    auto chain = image_streaming_bc_cache_get(tx_path, actual);
+    if (chain != nullptr) {
+      result.compressed = chain;
+      result.colorspace = chain->colorspace;
+      return result;
+    }
+  }
+
+  std::string colorspace;
+  ImBuf *base = image_streaming_load_tx_mip(tx_path, 0, &colorspace);
+  if (base == nullptr) {
+    return result;
+  }
+
+  if (needs_base_inspection) {
+    if (format == gpu::TextureFormat::SRGB_DXT1) {
+      actual = image_streaming_imbuf_is_opaque(*base) ? gpu::TextureFormat::SRGB_DXT1 :
+                                                        gpu::TextureFormat::SRGB_BC7;
+    }
+    else {
+      actual = (base->color_mode == ImColorMode::BW && base->byte_data() != nullptr) ?
+                   gpu::TextureFormat::UNORM_BC4 :
+                   gpu::TextureFormat::Invalid;
+    }
+    image_streaming_bc_decision_set(tx_path, format, actual);
+  }
+
+  if (actual == gpu::TextureFormat::Invalid) {
+    IMB_freeImBuf(base);
+    result.image = image_streaming_load_tx_mip(tx_path, lod, &result.colorspace);
+    result.image_lod = lod;
+    return result;
+  }
+
+  auto chain = image_streaming_bc_cache_get(tx_path, actual);
+  if (chain != nullptr) {
+    IMB_freeImBuf(base);
+    result.compressed = chain;
+    result.colorspace = chain->colorspace;
+    return result;
+  }
+
+  chain = image_streaming_build_compressed_chain(tx_path, actual, base, colorspace);
+  IMB_freeImBuf(base);
+  if (chain == nullptr) {
+    result.image = image_streaming_load_tx_mip(tx_path, lod, &result.colorspace);
+    result.image_lod = lod;
+    return result;
+  }
+  image_streaming_bc_cache_memory_insert(tx_path, actual, chain);
+  image_streaming_bc_cache_disk_write(tx_path, actual, *chain);
+  result.compressed = chain;
+  result.colorspace = chain->colorspace;
+  return result;
+}
+
+/* Returns true when a decode job exists or was scheduled for this key. Returns
+ * false when the prefetch queue is full or the chain is already in the memory
+ * cache; callers consume the cache through take/wait. */
+static bool image_streaming_prefetch(const std::string &tx_path,
+                                     int lod,
+                                     gpu::TextureFormat format)
 {
   if (tx_path.empty()) {
     return false;
   }
-  const std::string key = image_streaming_prefetch_key(tx_path, lod);
+  if (format != gpu::TextureFormat::Invalid &&
+      image_streaming_bc_cache_memory_get(tx_path, format) != nullptr)
+  {
+    return false;
+  }
+  const std::string key = image_streaming_prefetch_key(tx_path, lod, format);
+  std::scoped_lock lock(g_prefetch_mutex);
+  if (g_prefetch.find(key) != g_prefetch.end()) {
+    return true;
+  }
+  if (g_prefetch.size() >= MAX_PREFETCH_JOBS) {
+    return false;
+  }
+  auto entry = std::make_shared<StreamingPrefetch>();
+  entry->future = std::async(std::launch::async, [tx_path, lod, format]() -> StreamingMipResult {
+    return image_streaming_prefetch_job(tx_path, lod, format);
+  });
+  g_prefetch[key] = entry;
+  g_stream_counters.prefetch_jobs.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+static bool image_streaming_prefetch_ready(const std::string &tx_path,
+                                           int lod,
+                                           gpu::TextureFormat format)
+{
+  if (tx_path.empty()) {
+    return false;
+  }
+  if (format != gpu::TextureFormat::Invalid &&
+      image_streaming_bc_cache_memory_get(tx_path, format) != nullptr)
+  {
+    return true;
+  }
+  const std::string key = image_streaming_prefetch_key(tx_path, lod, format);
   std::scoped_lock lock(g_prefetch_mutex);
   auto iter = g_prefetch.find(key);
   return iter != g_prefetch.end() &&
          iter->second->future.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+}
+
+static bool image_streaming_prefetch_take(const std::string &tx_path,
+                                          int lod,
+                                          gpu::TextureFormat format,
+                                          StreamingMipResult &r_result)
+{
+  if (tx_path.empty()) {
+    return false;
+  }
+  const std::string key = image_streaming_prefetch_key(tx_path, lod, format);
+  std::shared_ptr<StreamingPrefetch> entry;
+  {
+    std::scoped_lock lock(g_prefetch_mutex);
+    auto iter = g_prefetch.find(key);
+    if (iter != g_prefetch.end() &&
+        iter->second->future.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+      entry = iter->second;
+      g_prefetch.erase(iter);
+    }
+  }
+  if (entry != nullptr) {
+    r_result = entry->future.get();
+    g_stream_counters.prefetch_ready.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+  if (format != gpu::TextureFormat::Invalid) {
+    auto chain = image_streaming_bc_cache_memory_get(tx_path, format);
+    if (chain != nullptr) {
+      r_result.compressed = chain;
+      r_result.colorspace = chain->colorspace;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* Block until the prefetch is done (used by final renders for determinism). */
+static StreamingMipResult image_streaming_prefetch_wait(const std::string &tx_path,
+                                                        int lod,
+                                                        gpu::TextureFormat format)
+{
+  StreamingMipResult result;
+  if (tx_path.empty()) {
+    return result;
+  }
+  const std::string key = image_streaming_prefetch_key(tx_path, lod, format);
+  std::shared_ptr<StreamingPrefetch> entry;
+  {
+    std::scoped_lock lock(g_prefetch_mutex);
+    auto iter = g_prefetch.find(key);
+    if (iter != g_prefetch.end()) {
+      entry = iter->second;
+      g_prefetch.erase(iter);
+    }
+  }
+  if (entry != nullptr) {
+    result = entry->future.get();
+    g_stream_counters.prefetch_ready.fetch_add(1, std::memory_order_relaxed);
+    return result;
+  }
+  if (format != gpu::TextureFormat::Invalid) {
+    auto chain = image_streaming_bc_cache_memory_get(tx_path, format);
+    if (chain != nullptr) {
+      result.compressed = chain;
+      result.colorspace = chain->colorspace;
+    }
+  }
+  return result;
+}
+
+/* Schedule asynchronous .tx mip decodes for every tile of a UDIM image.
+ * Returns true when no queued tile is still decoding. Tiles that cannot be
+ * queued because the prefetch pool is full are skipped here; the caller falls
+ * back to a synchronous decode for those. */
+static bool image_streaming_prefetch_tiles(Image *image,
+                                           int lod,
+                                           gpu::TextureFormat format)
+{
+  if (image == nullptr || image->source != IMA_SRC_TILED ||
+      (lod <= 0 && format == gpu::TextureFormat::Invalid))
+  {
+    return true;
+  }
+  bool all_ready = true;
+  for (ImageTile &tile : image->tiles) {
+    ImageUser iuser;
+    BKE_imageuser_default(&iuser);
+    iuser.tile = tile.tile_number;
+    const std::string tx_path = image_streaming_tx_path(*image, &iuser);
+    if (tx_path.empty()) {
+      continue;
+    }
+    if (!image_streaming_prefetch(tx_path, lod, format)) {
+      continue;
+    }
+    if (!image_streaming_prefetch_ready(tx_path, lod, format)) {
+      all_ready = false;
+    }
+  }
+  return all_ready;
 }
 
 void BKE_image_texture_streaming_set_final_pass(bool final_pass)
@@ -1078,55 +2032,12 @@ bool BKE_image_texture_streaming_final_pass()
   return g_stream_final_pass.load(std::memory_order_relaxed);
 }
 
-/* Take a finished prefetch result if available. Returns false when the job is
- * still running or missing. */
-static bool image_streaming_prefetch_take(const std::string &tx_path,
-                                          int lod,
-                                          StreamingMipResult &r_result)
+void BKE_image_texture_streaming_clear_compression_cache()
 {
-  if (tx_path.empty()) {
-    return false;
-  }
-  const std::string key = image_streaming_prefetch_key(tx_path, lod);
-  std::shared_ptr<StreamingPrefetch> entry;
-  {
-    std::scoped_lock lock(g_prefetch_mutex);
-    auto iter = g_prefetch.find(key);
-    if (iter == g_prefetch.end()) {
-      return false;
-    }
-    if (iter->second->future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-      return false;
-    }
-    entry = iter->second;
-    g_prefetch.erase(iter);
-  }
-  r_result = entry->future.get();
-  g_stream_counters.prefetch_ready.fetch_add(1, std::memory_order_relaxed);
-  return true;
-}
-
-/* Block until the prefetch is done (used by final renders for determinism). */
-static StreamingMipResult image_streaming_prefetch_wait(const std::string &tx_path, int lod)
-{
-  StreamingMipResult result;
-  if (tx_path.empty()) {
-    return result;
-  }
-  const std::string key = image_streaming_prefetch_key(tx_path, lod);
-  std::shared_ptr<StreamingPrefetch> entry;
-  {
-    std::scoped_lock lock(g_prefetch_mutex);
-    auto iter = g_prefetch.find(key);
-    if (iter == g_prefetch.end()) {
-      return result;
-    }
-    entry = iter->second;
-    g_prefetch.erase(iter);
-  }
-  result = entry->future.get();
-  g_stream_counters.prefetch_ready.fetch_add(1, std::memory_order_relaxed);
-  return result;
+  std::scoped_lock lock(g_bc_cache_mutex);
+  g_bc_cache.clear();
+  g_bc_decisions.clear();
+  g_bc_cache_bytes = 0;
 }
 
 void BKE_image_texture_streaming_clear_prefetch()
@@ -1310,6 +2221,21 @@ static gpu::Texture *image_streaming_create_texture(Image &image,
 
 /* -------------------------------------------------------------------- */
 /** \} */
+
+static bool image_streaming_imbuf_is_opaque(const ImBuf &ibuf)
+{
+  const uchar *rgba = ibuf.byte_data();
+  if (rgba == nullptr) {
+    return false;
+  }
+  const size_t count = size_t(ibuf.x) * size_t(ibuf.y);
+  for (size_t i = 0; i < count; i++) {
+    if (rgba[i * 4 + 3] != 255) {
+      return false;
+    }
+  }
+  return true;
+}
 
 static constexpr uint32_t TEXTURE_STREAMING_MAX_IMAGES = 4096;
 static std::atomic<uint32_t> g_texture_streaming_index{0};
@@ -1862,7 +2788,12 @@ static std::string image_streaming_source_path(const Image &image, const ImageUs
 {
   char filepath[FILE_MAX];
   STRNCPY(filepath, image.filepath);
-  BLI_path_abs(filepath, BKE_main_blendfile_path_from_global());
+  /* Images linked from another .blend have paths relative to the library file, not the main
+   * file. Resolving them against the main file produces a non-existent path, which makes the
+   * texture streaming cache miss and forces a full source decode. */
+  const char *base_path = (image.id.lib != nullptr) ? image.id.lib->filepath :
+                                                      BKE_main_blendfile_path_from_global();
+  BLI_path_abs(filepath, base_path);
 
   if (image.source == IMA_SRC_TILED) {
     int tile_number = 1001;
@@ -1921,6 +2852,78 @@ static std::string image_streaming_tx_path(const Image &image, const ImageUser *
   return result;
 }
 
+bool BKE_image_texture_streaming_has_tx_cache(Image *image, ImageUser *iuser)
+{
+  if (image == nullptr) {
+    return false;
+  }
+  const std::string tx_path = image_streaming_tx_path(*image, iuser);
+  return !tx_path.empty() && BLI_exists(tx_path.c_str());
+}
+
+int BKE_image_texture_streaming_material_lod(Image *image,
+                                            ImageUser *iuser,
+                                            uint32_t density_q)
+{
+  if (image == nullptr) {
+    return 0;
+  }
+  const bool use_streaming = BKE_image_texture_streaming_enabled();
+  const int res_lod = image_streaming_resolution_lod();
+  int requested_lod = image_streaming_forced_lod();
+  if (use_streaming) {
+    image_streaming_index_ensure(*image);
+    if (density_q > 0 && image->runtime->gpu_stream_width > 0 &&
+        image->runtime->gpu_stream_height > 0)
+    {
+      requested_lod = max_ii(requested_lod,
+                             image_streaming_lod_from_density(density_q,
+                                                              image->runtime->gpu_stream_width,
+                                                              image->runtime->gpu_stream_height));
+    }
+    requested_lod = min_ii(16, requested_lod + image_streaming_lod_bias());
+  }
+  requested_lod = max_ii(0, requested_lod);
+  if (use_streaming && BKE_image_texture_streaming_final_pass() &&
+      image->runtime->gpu_stream_lod_final >= 0)
+  {
+    requested_lod = image->runtime->gpu_stream_lod_final;
+  }
+  return min_ii(16, max_ii(requested_lod, res_lod));
+}
+
+bool BKE_image_texture_streaming_material_needs_full_preload(Image *image,
+                                                             ImageUser *iuser,
+                                                             uint32_t density_q)
+{
+  if (image == nullptr) {
+    return false;
+  }
+  if (BKE_image_texture_streaming_material_lod(image, iuser, density_q) < 2) {
+    return true;
+  }
+  return !BKE_image_texture_streaming_has_tx_cache(image, iuser);
+}
+
+bool BKE_image_texture_streaming_prefetch_material(Image *image,
+                                                   ImageUser *iuser,
+                                                   uint32_t density_q)
+{
+  if (image == nullptr || !BKE_image_texture_streaming_enabled()) {
+    return false;
+  }
+  const int lod = BKE_image_texture_streaming_material_lod(image, iuser, density_q);
+  const gpu::TextureFormat format = image_streaming_compression_format(*image);
+  if (lod < 2 && format == gpu::TextureFormat::Invalid) {
+    return false;
+  }
+  const std::string tx_path = image_streaming_tx_path(*image, iuser);
+  if (tx_path.empty() || !BLI_exists(tx_path.c_str())) {
+    return false;
+  }
+  return image_streaming_prefetch(tx_path, lod, format);
+}
+
 bool BKE_image_texture_streaming_mip_ready(Image *image,
                                            ImageUser *iuser,
                                            uint32_t density_q)
@@ -1937,14 +2940,15 @@ bool BKE_image_texture_streaming_mip_ready(Image *image,
                    image_streaming_lod_from_density(
                        density_q, image->runtime->gpu_stream_width, image->runtime->gpu_stream_height));
   lod = min_ii(16, lod + image_streaming_lod_bias());
-  if (lod < 2) {
+  const gpu::TextureFormat format = image_streaming_compression_format(*image);
+  if (lod < 2 && format == gpu::TextureFormat::Invalid) {
     return true;
   }
   const std::string tx_path = image_streaming_tx_path(*image, iuser);
   if (tx_path.empty()) {
     return true;
   }
-  return image_streaming_prefetch_ready(tx_path, lod);
+  return image_streaming_prefetch_ready(tx_path, lod, format);
 }
 
 static bool image_streaming_trace_enabled(const Image &image)
@@ -2200,14 +3204,30 @@ static ImageGPUTextures image_get_gpu_texture(
         ima->runtime->gpu_stream_lod_pending_frames = 0;
       }
 
-      if (allow_change && BKE_image_texture_streaming_viewport_progressive() &&
+      const bool wants_coarsen = desired_lod > current_lod;
+      if (wants_coarsen) {
+        g_viewport_coarsen_requested.store(true, std::memory_order_relaxed);
+      }
+      if (desired_lod != current_lod) {
+        /* Density feedback is delayed by a frame or two. Keep streaming alive
+         * after navigation stops so the last requested LOD is not dropped just
+         * before the two-frame coarsening hysteresis completes. */
+        BKE_image_texture_streaming_viewport_mark_work();
+      }
+
+      /* While any image wants a coarser mip, spend the frame's back slot on
+       * coarsening. This makes pulling the camera away release VRAM promptly
+       * instead of queueing behind many refinement requests. */
+      const bool coarsen_priority = g_viewport_coarsen_priority.load(std::memory_order_relaxed);
+      if (allow_change && (!coarsen_priority || wants_coarsen) &&
+          BKE_image_texture_streaming_viewport_progressive() &&
           BKE_image_texture_streaming_viewport_take_back_slot())
       {
         gpu::Texture **back_tex = &ima->runtime->gputexture_back[textarget][current_view];
-        gpu::Texture **back_map = (textarget == TEXTARGET_2D_ARRAY) ?
-                                      &ima->runtime->gputexture_back[TEXTARGET_TILE_MAPPING]
-                                                                   [current_view] :
-                                      nullptr;
+        gpu::Texture **back_map =
+            (textarget == TEXTARGET_2D_ARRAY) ?
+                &ima->runtime->gputexture_back[TEXTARGET_TILE_MAPPING][current_view] :
+                nullptr;
         image_get_gpu_texture(
             ima, iuser, nullptr, false, use_tile_mapping, density_q, false, back_tex, back_map);
         if (*back_tex != nullptr) {
@@ -2216,6 +3236,15 @@ static ImageGPUTextures image_get_gpu_texture(
           const int pending = g_viewport_swap_count.load(std::memory_order_relaxed);
           g_viewport_swap_count.store(pending + 1, std::memory_order_relaxed);
           BKE_image_texture_streaming_viewport_mark_work();
+          if (wants_coarsen) {
+            /* One coarsening upload per frame is enough; re-evaluated at the
+             * next frame boundary. */
+            g_viewport_coarsen_priority.store(false, std::memory_order_relaxed);
+          }
+        }
+        else {
+          /* A failed decode must not consume the frame's only back slot. */
+          g_viewport_back_budget.fetch_add(1, std::memory_order_relaxed);
         }
       }
     }
@@ -2264,11 +3293,13 @@ static ImageGPUTextures image_get_gpu_texture(
          * Keep sampling the current resident texture and swap atomically once
          * the worker finishes. Offline final renders set final_pass and wait
          * for determinism. */
+        const gpu::TextureFormat compression_format = image_streaming_compression_format(*ima);
         if (textarget == TEXTARGET_2D && !BKE_image_texture_streaming_final_pass() &&
-            desired_lod >= 2) {
+            (desired_lod >= 2 || compression_format != gpu::TextureFormat::Invalid)) {
           const std::string tx_path = image_streaming_tx_path(*ima, iuser);
-          if (!tx_path.empty() && !image_streaming_prefetch_ready(tx_path, desired_lod)) {
-            image_streaming_prefetch(tx_path, desired_lod);
+          if (!tx_path.empty() &&
+              !image_streaming_prefetch_ready(tx_path, desired_lod, compression_format)) {
+            image_streaming_prefetch(tx_path, desired_lod, compression_format);
             ima->runtime->gpu_stream_lod_pending = desired_lod;
             ima->runtime->gpu_stream_lod_pending_frames = 0;
             image_streaming_trace("KEEP", *ima, *result.texture, ima->runtime->gpu_stream_lod, desired_lod);
@@ -2324,12 +3355,20 @@ static ImageGPUTextures image_get_gpu_texture(
   /* Kick off the background mip decode as early as possible. In the try-only
    * pass the render thread must not block, so the result is consumed on the
    * next upload pass. */
-  if (try_only && use_streaming && textarget == TEXTARGET_2D && !use_viewers &&
-      requested_lod >= 2)
+  const gpu::TextureFormat compression_format = image_streaming_compression_format(*ima);
+  if (try_only && use_streaming && !use_viewers &&
+      (requested_lod >= 2 || compression_format != gpu::TextureFormat::Invalid))
   {
-    const std::string tx_path = image_streaming_tx_path(*ima, iuser);
-    if (!tx_path.empty()) {
-      image_streaming_prefetch(tx_path, requested_lod);
+    if (textarget == TEXTARGET_2D) {
+      const std::string tx_path = image_streaming_tx_path(*ima, iuser);
+      if (!tx_path.empty()) {
+        image_streaming_prefetch(tx_path, requested_lod, compression_format);
+      }
+    }
+    else if (textarget == TEXTARGET_2D_ARRAY && ima->source == IMA_SRC_TILED) {
+      /* Start decoding every UDIM tile while the caller is only probing for a
+       * cached texture. The next upload pass can then take the finished mips. */
+      image_streaming_prefetch_tiles(ima, requested_lod, compression_format);
     }
   }
 
@@ -2338,19 +3377,94 @@ static ImageGPUTextures image_get_gpu_texture(
     return result;
   }
 
+  const bool wants_compressed = compression_format != gpu::TextureFormat::Invalid;
+
   /* Phase 2 test path: read only the requested mip from a tiled .tx file. This
-   * avoids decoding the full source image. */
-  if (use_streaming && textarget == TEXTARGET_2D && !use_viewers && requested_lod >= 2) {
+   * avoids decoding the full source image. Compressed chains are built by the
+   * prefetch worker and cached in memory/disk. */
+  if (use_streaming && textarget == TEXTARGET_2D && !use_viewers &&
+      (requested_lod >= 2 || wants_compressed))
+  {
     const std::string tx_path = image_streaming_tx_path(*ima, iuser);
     if (!tx_path.empty()) {
       StreamingMipResult prefetched;
-      bool have_result = image_streaming_prefetch_take(tx_path, requested_lod, prefetched);
+      bool have_result = image_streaming_prefetch_take(
+          tx_path, requested_lod, compression_format, prefetched);
       if (!have_result) {
-        /* Final render / upload pass: decode deterministically. */
-        image_streaming_prefetch(tx_path, requested_lod);
-        prefetched = image_streaming_prefetch_wait(tx_path, requested_lod);
+        image_streaming_prefetch(tx_path, requested_lod, compression_format);
+        if (forced_texture != nullptr) {
+          /* Back double buffer: never stall the viewport on a chain that is
+           * still being decoded/compressed. Retry on the next frame. */
+          return result;
+        }
+        prefetched = image_streaming_prefetch_wait(
+            tx_path, requested_lod, compression_format);
       }
+
+      if (prefetched.compressed != nullptr) {
+        const CompressedMipChain &chain = *prefetched.compressed;
+        if (requested_lod >= 0 && requested_lod < chain.mip_count) {
+          const int base_w = max_ii(1, chain.width >> requested_lod);
+          const int base_h = max_ii(1, chain.height >> requested_lod);
+          const int mip_len = chain.mip_count - requested_lod;
+          const int64_t offset = chain.mip_offsets[requested_lod];
+          gpu::Texture *compressed = GPU_texture_create_compressed_2d(ima->id.name + 2,
+                                                                      base_w,
+                                                                      base_h,
+                                                                      mip_len,
+                                                                      chain.format,
+                                                                      GPU_TEXTURE_USAGE_SHADER_READ,
+                                                                      chain.data.data() + offset);
+          if (compressed != nullptr) {
+            *result.texture = compressed;
+            if (chain.format == gpu::TextureFormat::UNORM_BC4) {
+              GPU_texture_swizzle_set(compressed, "rrra");
+            }
+            GPU_texture_extend_mode(compressed, GPU_SAMPLER_EXTEND_MODE_REPEAT);
+            GPU_texture_anisotropic_filter(compressed, true);
+            ima->runtime->gpuflag |= IMA_GPU_MIPMAP_COMPLETE;
+            GPU_texture_mipmap_mode(compressed, true, true);
+            GPU_texture_original_size_set(compressed, chain.width, chain.height);
+            ima->runtime->gpu_stream_lod = requested_lod;
+            ima->runtime->gpu_stream_width = chain.width;
+            ima->runtime->gpu_stream_height = chain.height;
+            ima->runtime->gpu_stream_bc5 = chain.format == gpu::TextureFormat::UNORM_BC5;
+            ima->runtime->gpu_res_gen = res_gen;
+            image_streaming_account(*ima, int64_t(chain.data.size()) - offset, true);
+            const char *tag = "LOAD_BC1";
+            if (chain.format == gpu::TextureFormat::UNORM_BC5) {
+              tag = "LOAD_BC5";
+            }
+            else if (chain.format == gpu::TextureFormat::UNORM_BC4) {
+              tag = "LOAD_BC4";
+            }
+            else if (ELEM(chain.format,
+                          gpu::TextureFormat::UNORM_BC7,
+                          gpu::TextureFormat::SRGB_BC7))
+            {
+              tag = "LOAD_BC7";
+            }
+            image_streaming_trace(tag, *ima, compressed, requested_lod, requested_lod);
+            return result;
+          }
+        }
+      }
+
       ImBuf *tx_ibuf = prefetched.image;
+      if (tx_ibuf != nullptr &&
+          (requested_lod < 2 || prefetched.image_lod != requested_lod))
+      {
+        /* LOD 0/1 keeps the source-scaling path and a mismatched fallback mip
+         * must be decoded for this LOD. */
+        IMB_freeImBuf(tx_ibuf);
+        tx_ibuf = nullptr;
+      }
+      if (tx_ibuf == nullptr && requested_lod >= 2) {
+        std::string colorspace;
+        tx_ibuf = image_streaming_load_tx_mip(tx_path, requested_lod, &colorspace);
+        prefetched.colorspace = colorspace;
+      }
+
       if (tx_ibuf != nullptr) {
         const char *tx_colorspace = ima->colorspace_settings.name;
         /* The source colorspace token is parsed from the maketx DocumentName
@@ -2389,8 +3503,11 @@ static ImageGPUTextures image_get_gpu_texture(
           ima->runtime->gpu_stream_lod = requested_lod;
           ima->runtime->gpu_stream_width = full_w;
           ima->runtime->gpu_stream_height = full_h;
+          ima->runtime->gpu_stream_bc5 = false;
           ima->runtime->gpu_res_gen = res_gen;
-          image_streaming_account(*ima, int64_t(tx_ibuf->x) * tx_ibuf->y * 4, true);
+          const int64_t texel_bytes = int64_t(
+              IMB_gpu_get_texture_format_size(tx_ibuf, use_high_bitdepth, true));
+          image_streaming_account(*ima, int64_t(tx_ibuf->x) * tx_ibuf->y * texel_bytes, true);
           image_streaming_trace("LOAD_TX", *ima, *result.texture, requested_lod, requested_lod);
           vt_upload_visible_tiles(*ima, tx_path, requested_lod, full_w, full_h);
         }
@@ -2457,6 +3574,8 @@ static ImageGPUTextures image_get_gpu_texture(
       if (streamed_ibuf != nullptr) {
         const bool use_high_bitdepth = (ima->flag & IMA_HIGH_BITDEPTH);
         const bool store_premultiplied = BKE_image_has_gpu_texture_premultiplied_alpha(ima, ibuf);
+        const int64_t texel_bytes = int64_t(
+            IMB_gpu_get_texture_format_size(streamed_ibuf, use_high_bitdepth, true));
         *result.texture = image_streaming_create_texture(
             *ima, streamed_ibuf, use_high_bitdepth, store_premultiplied, true);
         IMB_freeImBuf(streamed_ibuf);
@@ -2470,8 +3589,10 @@ static ImageGPUTextures image_get_gpu_texture(
           ima->runtime->gpu_stream_lod = lod;
           ima->runtime->gpu_stream_width = ibuf->x;
           ima->runtime->gpu_stream_height = ibuf->y;
+          ima->runtime->gpu_stream_bc5 = false;
           ima->runtime->gpu_res_gen = res_gen;
-          image_streaming_account(*ima, int64_t(streamed_w) * streamed_h * 4, true);
+          image_streaming_account(
+              *ima, int64_t(streamed_w) * streamed_h * texel_bytes, true);
           image_streaming_trace("LOAD_SCALED", *ima, *result.texture, lod, lod);
           return result;
         }
@@ -2493,15 +3614,45 @@ static ImageGPUTextures image_get_gpu_texture(
     {
       array_lod = requested_lod;
     }
-    *result.texture = gpu_texture_create_tile_array(ima, ibuf, array_lod);
+    /* The front buffer and final renders must never observe a missing texture,
+     * so they wait for the in-flight tile decodes. The back double buffer is
+     * speculative: skip this frame and retry once the tiles are ready. */
+    const bool wait_for_tiles = (forced_texture == nullptr);
+    size_t tile_bytes_per_texel = 4;
+    int64_t tile_texture_bytes = 0;
+    *result.texture = gpu_texture_create_tile_array(ima,
+                                                    ibuf,
+                                                    array_lod,
+                                                    wait_for_tiles,
+                                                    compression_format,
+                                                    &tile_bytes_per_texel,
+                                                    &tile_texture_bytes);
+    if (*result.texture == nullptr) {
+      /* The back buffer skips a frame while tiles decode. Do not build or
+       * replace the tile mapping in that case, otherwise every retry leaks the
+       * previous back mapping texture. */
+      return result;
+    }
     *result.tile_mapping = gpu_texture_create_tile_mapping(ima, iuser ? iuser->multiview_eye : 0);
-    if (*result.texture != nullptr && array_lod > 0) {
+    if (*result.texture != nullptr && (array_lod > 0 || tile_texture_bytes > 0)) {
       ima->runtime->gpu_stream_lod = array_lod;
       ima->runtime->gpu_stream_width = ibuf->x;
       ima->runtime->gpu_stream_height = ibuf->y;
+      ima->runtime->gpu_stream_bc5 = compression_format == gpu::TextureFormat::UNORM_BC5;
+      const int64_t tiles_bytes = (tile_texture_bytes > 0) ?
+                                      tile_texture_bytes :
+                                      int64_t(GPU_texture_width(*result.texture)) *
+                                          GPU_texture_height(*result.texture) *
+                                          GPU_texture_depth(*result.texture) *
+                                          int64_t(tile_bytes_per_texel);
+      image_streaming_account(*ima, tiles_bytes, true);
+    }
+    else if (*result.texture != nullptr) {
+      /* Full-resolution uncompressed array fallback. */
       const int64_t tiles_bytes = int64_t(GPU_texture_width(*result.texture)) *
                                   GPU_texture_height(*result.texture) *
-                                  GPU_texture_depth(*result.texture) * 4;
+                                  GPU_texture_depth(*result.texture) *
+                                  int64_t(tile_bytes_per_texel);
       image_streaming_account(*ima, tiles_bytes, true);
     }
   }
@@ -2524,11 +3675,22 @@ static ImageGPUTextures image_get_gpu_texture(
         ima->runtime->gpuflag |= IMA_GPU_MIPMAP_COMPLETE;
         GPU_texture_mipmap_mode(*result.texture, true, true);
       }
+
+      /* Account the full-resolution fallback too, otherwise the residency
+       * report and the eviction budget miss textures that bypassed the
+       * streaming paths (lod 0 or unsupported formats). */
+      const int64_t texel_bytes = int64_t(
+          IMB_gpu_get_texture_format_size(ibuf, use_high_bitdepth, true));
+      image_streaming_account(*ima,
+                              int64_t(GPU_texture_width(*result.texture)) *
+                                  GPU_texture_height(*result.texture) * texel_bytes,
+                              true);
     }
   }
 
   if (*result.texture) {
     GPU_texture_original_size_set(*result.texture, ibuf->x, ibuf->y);
+    ima->runtime->gpu_stream_bc5 = false;
     ima->runtime->gpu_res_gen = res_gen;
   }
 
@@ -2629,6 +3791,7 @@ static void image_free_gpu(Image *ima, const bool immediate)
   }
 
   ima->runtime->gpuflag &= ~IMA_GPU_MIPMAP_COMPLETE;
+  ima->runtime->gpu_stream_bc5 = false;
 }
 
 void BKE_image_free_gputextures(Image *ima)

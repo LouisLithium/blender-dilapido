@@ -318,6 +318,10 @@ class Texture {
       case TextureFormat::SNORM_DXT1:
       case TextureFormat::SNORM_DXT3:
       case TextureFormat::SNORM_DXT5:
+      case TextureFormat::UNORM_BC4:
+      case TextureFormat::UNORM_BC5:
+      case TextureFormat::UNORM_BC7:
+      case TextureFormat::SRGB_BC7:
       case TextureFormat::SRGBA_8_8_8:
       case TextureFormat::UFLOAT_9_9_9_EXP_5:
         BLI_assert_msg(0, "Texture cannot be attached to a framebuffer because of its type");
@@ -378,11 +382,15 @@ inline size_t to_block_size(TextureFormat data_type)
   switch (data_type) {
     case TextureFormat::SRGB_DXT1:
     case TextureFormat::SNORM_DXT1:
+    case TextureFormat::UNORM_BC4:
       return 8;
     case TextureFormat::SRGB_DXT3:
     case TextureFormat::SRGB_DXT5:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
       return 16;
     default:
       BLI_assert_msg(0, "Texture format is not a compressed format");
@@ -505,10 +513,14 @@ inline GPUTextureFormatFlag to_format_flag(TextureFormat format)
     case TextureFormat::SRGB_DXT1:
     case TextureFormat::SRGB_DXT3:
     case TextureFormat::SRGB_DXT5:
+    case TextureFormat::SRGB_BC7:
       return GPU_FORMAT_NORMALIZED_INTEGER | GPU_FORMAT_COMPRESSED | GPU_FORMAT_SRGB;
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
       return GPU_FORMAT_NORMALIZED_INTEGER | GPU_FORMAT_COMPRESSED;
     case TextureFormat::SRGBA_8_8_8:
       return GPU_FORMAT_NORMALIZED_INTEGER | GPU_FORMAT_SRGB;
@@ -667,6 +679,10 @@ constexpr bool validate_data_format(TextureFormat tex_format, eGPUDataFormat dat
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
       /* TODO(fclem): GPU_DATA_COMPRESSED for each compression? Wouldn't it be overkill?
        * For now, expect format to be set to float. */
       return ELEM(data_format, GPU_DATA_FLOAT);
@@ -773,6 +789,10 @@ inline eGPUDataFormat to_texture_data_format(TextureFormat tex_format)
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
       /* TODO(fclem): GPU_DATA_COMPRESSED for each compression? Wouldn't it be overkill?
        * For now, expect format to be set to float. */
       return GPU_DATA_FLOAT;
@@ -871,6 +891,10 @@ inline GPUFrameBufferBits to_framebuffer_bits(TextureFormat tex_format)
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
     case TextureFormat::SRGBA_8_8_8:
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
       BLI_assert_msg(0, "This texture format is not compatible with framebuffer attachment.");

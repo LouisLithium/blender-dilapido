@@ -339,6 +339,14 @@ inline GLenum to_gl_data_format(TextureFormat format)
       return GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
     case TextureFormat::SNORM_DXT5:
       return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+    case TextureFormat::UNORM_BC4:
+      return GL_COMPRESSED_RED_RGTC1;
+    case TextureFormat::UNORM_BC5:
+      return GL_COMPRESSED_RG_RGTC2;
+    case TextureFormat::UNORM_BC7:
+      return GL_COMPRESSED_RGBA_BPTC_UNORM;
+    case TextureFormat::SRGB_BC7:
+      return GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM;
     case TextureFormat::SRGBA_8_8_8:
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
       return GL_RGB;

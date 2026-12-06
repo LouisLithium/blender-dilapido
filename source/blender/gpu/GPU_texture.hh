@@ -119,6 +119,10 @@ enum class TextureFormat : uint8_t {
   SNORM_DXT1_(impl) \
   SNORM_DXT3_(impl) \
   SNORM_DXT5_(impl) \
+  UNORM_BC4_(impl) \
+  UNORM_BC5_(impl) \
+  UNORM_BC7_(impl) \
+  SRGB_BC7_(impl) \
   SRGB_DXT1_(impl) \
   SRGB_DXT3_(impl) \
   SRGB_DXT5_(impl)
@@ -865,6 +869,19 @@ gpu::Texture *GPU_texture_create_compressed_2d(const char *name,
                                                const void *data);
 
 /**
+ * Create a compressed 2D array texture. The data is laid out mip-major, then
+ * layer-major (all layers of mip 0, then all layers of mip 1, ...).
+ */
+gpu::Texture *GPU_texture_create_compressed_2d_array(const char *name,
+                                                     int width,
+                                                     int height,
+                                                     int layers,
+                                                     int mip_len,
+                                                     gpu::TextureFormat format,
+                                                     eGPUTextureUsage usage,
+                                                     const void *data);
+
+/**
  * Create a buffer texture that allow access to a buffer \a vertex_buf through a sampler of type
  * `(FLOAT/INT/UINT)_BUFFER`.
  */
@@ -1295,6 +1312,12 @@ size_t GPU_texture_component_len(gpu::TextureFormat format);
  * Return the expected number of bytes for one pixel of \a data_format data.
  */
 size_t GPU_texture_dataformat_size(eGPUDataFormat data_format);
+
+/**
+ * Return the expected number of bytes for one pixel of \a format.
+ * Compressed formats are rounded up to the next integer byte.
+ */
+size_t GPU_texture_format_size(gpu::TextureFormat format);
 
 /**
  * Return the texture format as a string for display purpose.

@@ -9,6 +9,8 @@
 #include "BLI_time.h"
 #include "DNA_material_types.h"
 
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 
 #include "BKE_image.hh"
@@ -204,17 +206,23 @@ uint32_t MaterialModule::texture_feedback_get(blender::Image &image)
   const int64_t info_base = int64_t(index) * 4;
   if (info_base + 3 < texture_page_info_buf_.size() && image.runtime->gpu_vt_enabled != 0) {
     texture_page_info_buf_[info_base + 0] = image.runtime->gpu_vt_grid_x |
-                                           (image.runtime->gpu_vt_grid_y << 16);
+                                            (image.runtime->gpu_vt_grid_y << 16);
     texture_page_info_buf_[info_base + 1] = image.runtime->gpu_vt_mip;
     texture_page_info_buf_[info_base + 2] = image.runtime->gpu_vt_enabled;
     texture_page_info_buf_[info_base + 3] = 0;
   }
   const uint32_t feedback = texture_lod_feedback_[index];
   if (feedback == 0) {
-    /* Not sampled this frame. Keep the last known density so repeated renders
-     * and viewport redraws can keep the refined texture. */
+    /* Not sampled this frame. In the viewport, a stale density (for example
+     * from before the image left the view) must not keep requesting a coarser
+     * mip; keep the resident texture until the image is sampled again. */
+    if (inst_.is_viewport()) {
+      return uint32_t(-1);
+    }
+    /* Offline: keep the last known density so repeated passes can keep the
+     * refined texture. */
     return (image.runtime->gpu_stream_density == 0) ? uint32_t(-1) :
-                                                     image.runtime->gpu_stream_density;
+                                                      image.runtime->gpu_stream_density;
   }
   image.runtime->gpu_stream_density = feedback;
   return feedback;
@@ -265,6 +273,53 @@ void MaterialModule::end_sync()
     return;
   }
 
+  /* Many materials reference the same image. The GPU texture is cached per
+   * (image, target, eye), so processing the same image more than once only
+   * repeats decode/upload lookups. Keep the last reference per key so the
+   * loaded frame/view matches the last material that requested it. */
+  struct QueueKey {
+    const void *image;
+    bool use_tile_mapping;
+    int eye;
+  };
+  Vector<GPUMaterialTexture *> unique_queue;
+  Vector<QueueKey> unique_keys;
+  unique_queue.reserve(texture_loading_queue_.size());
+  unique_keys.reserve(texture_loading_queue_.size());
+  for (GPUMaterialTexture *tex : texture_loading_queue_) {
+    const QueueKey key{static_cast<const void *>(tex->ima),
+                       tex->tiled_mapping_name[0] != '\0',
+                       tex->iuser_available ? tex->iuser.multiview_eye : 0};
+    int existing = -1;
+    for (int i = 0; i < unique_keys.size(); i++) {
+      if (unique_keys[i].image == key.image &&
+          unique_keys[i].use_tile_mapping == key.use_tile_mapping &&
+          unique_keys[i].eye == key.eye)
+      {
+        existing = i;
+        break;
+      }
+    }
+    if (existing >= 0) {
+      unique_queue[existing] = tex;
+    }
+    else {
+      unique_keys.append(key);
+      unique_queue.append(tex);
+    }
+  }
+
+  if (std::getenv("BLENDER_EEVEE_TEX_NO_DEDUP")) {
+    unique_queue = texture_loading_queue_;
+  }
+
+  if (std::getenv("BLENDER_EEVEE_TEX_STATS")) {
+    printf("EEVEE_TEX_QUEUE entries=%zu unique=%zu\n",
+           size_t(texture_loading_queue_.size()),
+           size_t(unique_queue.size()));
+    fflush(stdout);
+  }
+
   if (inst_.is_viewport()) {
     /* Avoid ghosting of textures. */
     inst_.sampling.reset();
@@ -274,13 +329,53 @@ void MaterialModule::end_sync()
 
   BKE_image_texture_streaming_staging_begin_frame();
 
-  /* The .tx test path reads only the requested mip; preloading the full ImBuf
-   * would defeat the RAM savings. */
-  if (!BKE_image_texture_streaming_enabled()) {
+  /* The .tx path reads only the requested mip; preloading the full ImBuf would defeat the RAM
+   * savings. For images that will be decoded from the source (LOD < 2 or no .tx cache), decode
+   * in parallel here so the serial GPU upload below only has to create textures. */
+  const bool streaming = BKE_image_texture_streaming_enabled();
+  Vector<GPUMaterialTexture *> preload_queue;
+  int tx_prefetch_count = 0;
+  uint64_t lod_sum = 0;
+  int lod_min = 99;
+  int lod_max = -1;
+  if ((!inst_.is_viewport() || !streaming) &&
+      std::getenv("BLENDER_EEVEE_TEX_NO_PRELOAD") == nullptr)
+  {
+    preload_queue.reserve(unique_queue.size());
+    for (GPUMaterialTexture *tex : unique_queue) {
+      ImageUser *iuser = tex->iuser_available ? &tex->iuser : nullptr;
+      BKE_image_get_tile(tex->ima, 0);
+      const uint32_t density_q = texture_feedback_get(*tex->ima);
+      const int lod = BKE_image_texture_streaming_material_lod(tex->ima, iuser, density_q);
+      lod_sum += uint64_t(lod);
+      lod_min = std::min(lod_min, lod);
+      lod_max = std::max(lod_max, lod);
+      if (BKE_image_texture_streaming_material_needs_full_preload(tex->ima, iuser, density_q)) {
+        preload_queue.append(tex);
+      }
+      else if (BKE_image_texture_streaming_prefetch_material(tex->ima, iuser, density_q)) {
+        tx_prefetch_count++;
+      }
+    }
+  }
+
+  if (std::getenv("BLENDER_EEVEE_TEX_STATS")) {
+    printf("EEVEE_TEX_PRELOAD unique=%zu preload=%zu tx_prefetch=%d streaming=%d lod=%d..%d avg=%.1f\n",
+           size_t(unique_queue.size()),
+           size_t(preload_queue.size()),
+           tx_prefetch_count,
+           int(streaming),
+           lod_min,
+           lod_max,
+           unique_queue.is_empty() ? 0.0 : double(lod_sum) / double(unique_queue.size()));
+    fflush(stdout);
+  }
+
+  if (!preload_queue.is_empty()) {
     /* Load files from disk in a multithreaded manner. Allow better parallelism. */
-    threading::parallel_for(texture_loading_queue_.index_range(), 1, [&](const IndexRange range) {
+    threading::parallel_for(preload_queue.index_range(), 1, [&](const IndexRange range) {
       for (auto i : range) {
-        GPUMaterialTexture *tex = texture_loading_queue_[i];
+        GPUMaterialTexture *tex = preload_queue[i];
         ImageUser *iuser = tex->iuser_available ? &tex->iuser : nullptr;
         BKE_image_get_tile(tex->ima, 0);
         threading::isolate_task([&]() {
@@ -292,7 +387,7 @@ void MaterialModule::end_sync()
   }
 
   /* Tag time is not thread-safe. */
-  for (GPUMaterialTexture *tex : texture_loading_queue_) {
+  for (GPUMaterialTexture *tex : unique_queue) {
     BKE_image_tag_time(tex->ima);
   }
 
@@ -303,10 +398,10 @@ void MaterialModule::end_sync()
   /* Upload to the GPU (create gpu::Texture). This part still requires a valid GPU context and
    * is not easily parallelized. */
   const bool viewport_upload = inst_.is_viewport();
-  if (viewport_upload && !texture_loading_queue_.is_empty()) {
+  if (viewport_upload && !unique_queue.is_empty()) {
     BKE_image_texture_streaming_viewport_mark_work();
   }
-  for (GPUMaterialTexture *tex : texture_loading_queue_) {
+  for (GPUMaterialTexture *tex : unique_queue) {
     BLI_assert(tex->ima);
     GPU_debug_group_begin(tex->ima->id.name);
 

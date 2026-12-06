@@ -349,6 +349,16 @@ void Instance::update_eval_members()
     streaming_enabled = std::atoi(env_dynamic) != 0;
   }
   BKE_image_texture_streaming_set_enabled(streaming_enabled);
+  const bool compression_enabled = (scene_orig != nullptr) ?
+                                       scene_orig->eevee.use_texture_streaming_compression :
+                                       true;
+  const bool compression_normal_enabled =
+      (scene_orig != nullptr) ? scene_orig->eevee.use_texture_streaming_compression_normal :
+                                 true;
+  const bool compression_data_enabled =
+      (scene_orig != nullptr) ? scene_orig->eevee.use_texture_streaming_compression_data : true;
+  BKE_image_texture_streaming_set_compression(
+      compression_enabled, compression_normal_enabled, compression_data_enabled);
   if (scene_orig != nullptr) {
     BKE_image_texture_streaming_set_budget_mb(scene_orig->eevee.texture_streaming_budget_mb);
   }
@@ -442,7 +452,9 @@ void Instance::begin_sync()
 
 void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
 {
+  GPU_debug_group_begin("Sync.Object.Callback");
   if (skip_render_) {
+    GPU_debug_group_end();
     return;
   }
 
@@ -455,47 +467,69 @@ void Instance::object_sync(ObjectRef &ob_ref, Manager & /*manager*/)
                                        OB_VOLUME,
                                        OB_LAMP,
                                        OB_LIGHTPROBE);
+  GPU_debug_group_begin("Sync.Object.Prepare");
   const int ob_visibility = DRW_object_visibility_in_active_context(ob);
   const bool partsys_is_visible = (ob_visibility & OB_VISIBLE_PARTICLES) != 0 &&
                                   (ob->type == OB_MESH);
   const bool object_is_visible = DRW_object_is_renderable(ob) &&
                                  (ob_visibility & OB_VISIBLE_SELF) != 0;
+  GPU_debug_group_end();
 
   if (!is_renderable_type || (!partsys_is_visible && !object_is_visible)) {
+    GPU_debug_group_end();
     return;
   }
 
   if (partsys_is_visible && ob != draw_ctx->object_edit) {
+    GPU_debug_group_begin("Sync.Object.Hair");
     auto sync_hair = [&](const HairParticleInfo &info) { sync.sync_curves(ob_ref, &info); };
     foreach_hair_particle(*this, ob_ref, sync_hair);
+    GPU_debug_group_end();
   }
 
   if (object_is_visible) {
     switch (ob->type) {
       case OB_LAMP:
+        GPU_debug_group_begin("Sync.Object.Lamp");
         lights.sync_light(ob_ref);
+        GPU_debug_group_end();
         break;
-      case OB_MESH:
-        if (!sync.sync_sculpt(ob_ref)) {
+      case OB_MESH: {
+        GPU_debug_group_begin("Sync.Object.Sculpt");
+        const bool is_sculpt = sync.sync_sculpt(ob_ref);
+        GPU_debug_group_end();
+        if (!is_sculpt) {
+          GPU_debug_group_begin("Sync.Object.Mesh");
           sync.sync_mesh(ob_ref);
+          GPU_debug_group_end();
         }
         break;
+      }
       case OB_POINTCLOUD:
+        GPU_debug_group_begin("Sync.Object.PointCloud");
         sync.sync_pointcloud(ob_ref);
+        GPU_debug_group_end();
         break;
       case OB_VOLUME:
+        GPU_debug_group_begin("Sync.Object.Volume");
         sync.sync_volume(ob_ref);
+        GPU_debug_group_end();
         break;
       case OB_CURVES:
+        GPU_debug_group_begin("Sync.Object.Curves");
         sync.sync_curves(ob_ref);
+        GPU_debug_group_end();
         break;
       case OB_LIGHTPROBE:
+        GPU_debug_group_begin("Sync.Object.LightProbe");
         light_probes.sync_probe(ob_ref);
+        GPU_debug_group_end();
         break;
       default:
         break;
     }
   }
+  GPU_debug_group_end();
 }
 
 void Instance::end_sync()
@@ -538,20 +572,32 @@ void Instance::end_sync()
 
 void Instance::render_sync()
 {
+  GPU_debug_group_begin("Sync.ManagerBegin");
   manager->begin_sync();
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.Begin");
   begin_sync();
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.Objects");
   DRW_render_object_iter(
       render, depsgraph, [this](draw::ObjectRef &ob_ref, RenderEngine *, Depsgraph *) {
         this->object_sync(ob_ref, *this->manager);
       });
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.Velocity");
   velocity.geometry_steps_fill();
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.End");
   end_sync();
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.ManagerEnd");
   manager->end_sync();
+  GPU_debug_group_end();
 }
 
 bool Instance::needs_lightprobe_sphere_passes() const
@@ -595,6 +641,7 @@ void Instance::render_sample()
 
   /* Motion blur may need to do re-sync after a certain number of sample. */
   if (!is_viewport() && sampling.do_render_sync()) {
+    GPU_debug_group_begin("EEVEE.render_sync");
     render_sync();
     while (materials.queued_shaders_count > 0 || materials.queued_textures_count > 0) {
       GPU_pass_cache_wait_for_all();
@@ -605,17 +652,23 @@ void Instance::render_sample()
        * same step can cause mismatching `has_motion` values between sync. */
       render_sync();
     }
+    GPU_debug_group_end();
   }
 
   DebugScope debug_scope(debug_scope_render_sample, "EEVEE.render_sample");
 
+  GPU_debug_group_begin("EEVEE.render_sample");
+
   {
     /* Critical section. Potential gpu::Shader concurrent usage. */
+    GPU_debug_group_begin("EEVEE.sample_submit");
     DRW_submission_start();
 
+    GPU_debug_group_begin("EEVEE.sample_setup");
     sampling.step();
     film.update_sample_table();
     uniform_data.push_update();
+    GPU_debug_group_end();
 
     capture_view.render_world();
     lookdev.rotate_world();
@@ -626,8 +679,13 @@ void Instance::render_sample()
     lookdev_view.render();
 
     DRW_submission_end();
+    GPU_debug_group_end();
   }
+  GPU_debug_group_begin("EEVEE.motion_blur");
   motion_blur.step();
+  GPU_debug_group_end();
+
+  GPU_debug_group_end();
 }
 
 void Instance::render_read_result(RenderLayer *render_layer, const char *view_name)
@@ -732,6 +790,8 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
 
   DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_frame");
 
+  GPU_debug_group_begin("EEVEE.render_frame");
+
   /* TODO: Break on RE_engine_test_break(engine) */
   while (!sampling.finished()) {
     this->render_sample();
@@ -770,6 +830,8 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
     }
 #endif
   }
+
+  GPU_debug_group_end();
 
   this->film.cryptomatte_sort();
 

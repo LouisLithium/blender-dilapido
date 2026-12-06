@@ -2117,6 +2117,18 @@ static void rna_SceneEEVEE_texture_resolution_render_set(PointerRNA *ptr, float 
   eevee->texture_resolution_render = value;
 }
 
+static int rna_SceneEEVEE_shadow_jitter_interval_get(PointerRNA *ptr)
+{
+  const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
+  return (eevee->shadow_jitter_interval >= 1) ? eevee->shadow_jitter_interval : 1;
+}
+
+static void rna_SceneEEVEE_shadow_jitter_interval_set(PointerRNA *ptr, int value)
+{
+  SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
+  eevee->shadow_jitter_interval = std::max(1, std::min(value, 16));
+}
+
 static int rna_SceneEEVEE_texture_streaming_viewport_backs_get(PointerRNA *ptr)
 {
   const SceneEEVEE *eevee = static_cast<const SceneEEVEE *>(ptr->data);
@@ -2161,6 +2173,16 @@ static void rna_SceneEEVEE_texture_streaming_update(Main * /*bmain*/,
     eevee->texture_streaming_prepass_lod = 3;
     eevee->texture_streaming_budget_mb = 4096;
   }
+}
+
+static void rna_SceneEEVEE_texture_compression_update(Main * /*bmain*/,
+                                                      Scene *scene,
+                                                      PointerRNA * /*ptr*/)
+{
+  BKE_image_texture_streaming_set_compression(
+      scene->eevee.use_texture_streaming_compression,
+      scene->eevee.use_texture_streaming_compression_normal,
+      scene->eevee.use_texture_streaming_compression_data);
 }
 
 static void rna_SceneEEVEE_shadow_resolution_update(Main * /*bmain*/,
@@ -8795,6 +8817,30 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 
+  prop = RNA_def_property(srna, "shadow_jitter_interval", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_funcs(prop,
+                             "rna_SceneEEVEE_shadow_jitter_interval_get",
+                             "rna_SceneEEVEE_shadow_jitter_interval_set",
+                             nullptr);
+  RNA_def_property_range(prop, 1, 16);
+  RNA_def_property_ui_text(
+      prop,
+      "Transparent Shadow Update",
+      "Update shadow maps cast by transparent materials every N samples. "
+      "Higher values render faster but can leave more noise in their shadows");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
+  prop = RNA_def_property(srna, "use_transparent_shadow_atlas", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_ui_text(
+      prop,
+      "Transparent-Only Shadow Updates",
+      "Render jittered transparent shadow casters into a separate atlas so their per-sample "
+      "updates do not re-rasterize opaque casters. Uses one additional shadow atlas of the same "
+      "size as the shadow pool");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
+
   prop = RNA_def_property(srna, "light_threshold", PROP_FLOAT, PROP_UNSIGNED);
   RNA_def_property_ui_text(prop,
                            "Light Threshold",
@@ -8850,6 +8896,43 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_update(
       prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_texture_streaming_update");
 
+  prop = RNA_def_property(srna, "use_texture_streaming_compression", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "use_texture_streaming_compression", 1);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop,
+      "Compress Textures",
+      "Store sRGB color textures as BC1 (opaque) or BC7 (with alpha) to reduce VRAM");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_texture_compression_update");
+
+  prop = RNA_def_property(
+      srna, "use_texture_streaming_compression_normal", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "use_texture_streaming_compression_normal", 1);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop,
+      "Compress Normals",
+      "Store normal maps as BC5 (two channels, Z reconstructed in the material)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_texture_compression_update");
+
+  prop = RNA_def_property(
+      srna, "use_texture_streaming_compression_data", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(
+      prop, nullptr, "use_texture_streaming_compression_data", 1);
+  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_ui_text(
+      prop,
+      "Compress Data",
+      "Store single-channel Non-Color data textures as BC4 (half the base-level size of R8)");
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_update(
+      prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_texture_compression_update");
+
   prop = RNA_def_property(srna, "texture_streaming_prepass_lod", PROP_INT, PROP_NONE);
   RNA_def_property_int_sdna(prop, nullptr, "texture_streaming_prepass_lod");
   RNA_def_property_range(prop, 0, 8);
@@ -8902,7 +8985,9 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
   RNA_def_property_int_default(prop, 1);
   RNA_def_property_ui_text(prop,
                            "Viewport Backs per Frame",
-                           "Image LOD swaps prepared per viewport frame");
+                           "Image LOD swaps prepared per viewport frame. Values above 1 are "
+                           "experimental and can trigger VK_ERROR_DEVICE_LOST on current "
+                           "Vulkan drivers");
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(prop, NC_SCENE | ND_RENDER_OPTIONS, nullptr);
 

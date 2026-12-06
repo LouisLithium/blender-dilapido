@@ -57,10 +57,30 @@ void point_map_to_tube(float3 vin, float3 &vout)
   vout = float3(u, v, 0.0f);
 }
 
+/* The image-index push constant also carries a BC5 flag:
+ * - viewport: image_index | 0x40000000
+ * - final pass: -2 (image_index -1, no feedback)
+ * - everything else: plain image_index, or -1 for the final pass. */
+void texture_streaming_decode_info(float info_float, int &image_index, int &is_bc5)
+{
+  const int code = int(info_float);
+  is_bc5 = code & 1;
+  image_index = (code >> 1) - 1;
+}
+
+void texture_streaming_mark_bc5_normal(float4 &color)
+{
+  /* BC5 has no blue channel. Keep the sampled B at zero; the Normal Map node
+   * treats zero B with a non-black R/G as the two-channel encoding. */
+  color.z = 0.0f;
+}
+
 [[node]]
 void node_tex_image_linear(float3 co, sampler2D ima, float ima_info_float, float4 &color, float &alpha)
 {
-  int ima_info = floatBitsToInt(ima_info_float);
+  int ima_info;
+  int is_bc5;
+  texture_streaming_decode_info(ima_info_float, ima_info, is_bc5);
 #ifdef GPU_FRAGMENT_SHADER
   float2 dx = gpu_dfdx(co.xy) * texture_lod_bias_get();
   float2 dy = gpu_dfdy(co.xy) * texture_lod_bias_get();
@@ -74,6 +94,9 @@ void node_tex_image_linear(float3 co, sampler2D ima, float ima_info_float, float
    * enabled for its dedicated tests. */
   color = textureGrad(ima, co.xy, dx, dy);
 #  endif
+  if (is_bc5 != 0) {
+    texture_streaming_mark_bc5_normal(color);
+  }
   texture_streaming_write_feedback(ima_info, co.xy, dx, dy);
 #else
   color = texture(ima, co.xy);
@@ -86,8 +109,13 @@ void node_tex_image_linear(float3 co, sampler2D ima, float ima_info_float, float
 [[node]]
 void node_tex_image_cubic(float3 co, sampler2D ima, float ima_info_float, float4 &color, float &alpha)
 {
-  int ima_info = floatBitsToInt(ima_info_float);
+  int ima_info;
+  int is_bc5;
+  texture_streaming_decode_info(ima_info_float, ima_info, is_bc5);
   color = texture_bicubic(ima, co.xy);
+  if (is_bc5 != 0) {
+    texture_streaming_mark_bc5_normal(color);
+  }
   alpha = color.a;
 
 #ifdef GPU_FRAGMENT_SHADER
@@ -108,7 +136,10 @@ void tex_box_sample_linear(float3 texco,
                            float4 &color2,
                            float4 &color3)
 {
-  texture_streaming_write_feedback_max(floatBitsToInt(ima_info_float));
+  int ima_info;
+  int is_bc5;
+  texture_streaming_decode_info(ima_info_float, ima_info, is_bc5);
+  texture_streaming_write_feedback_max(ima_info);
   /* X projection */
   float2 uv = texco.yz;
   if (N.x < 0.0f) {
@@ -127,6 +158,11 @@ void tex_box_sample_linear(float3 texco,
     uv.x = 1.0f - uv.x;
   }
   color3 = texture(ima, uv);
+  if (is_bc5 != 0) {
+    texture_streaming_mark_bc5_normal(color1);
+    texture_streaming_mark_bc5_normal(color2);
+    texture_streaming_mark_bc5_normal(color3);
+  }
 }
 
 [[node]]

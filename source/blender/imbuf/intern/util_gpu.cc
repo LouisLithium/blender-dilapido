@@ -43,8 +43,11 @@ static bool imb_is_grayscale_texture_format_compatible(const ImBuf *ibuf)
        * and can therefore be optimized. */
       return true;
     }
-    /* TODO: Support gray-scale byte buffers.
-     * The challenge is that Blender always stores byte images as RGBA. */
+    if (IMB_colormanagement_space_is_data(ibuf->byte_buffer.colorspace)) {
+      /* Data textures keep their byte values unchanged. Even though Blender stores byte images
+       * as RGBA, `imb_gpu_get_data()` packs the first channel into a single-channel upload. */
+      return true;
+    }
     return false;
   }
 
@@ -499,6 +502,13 @@ gpu::TextureFormat IMB_gpu_get_texture_format(const ImBuf *ibuf,
   gpu::TextureFormat gpu_texture_format;
   imb_gpu_get_format(ibuf, high_bitdepth, use_grayscale, &gpu_texture_format);
   return gpu_texture_format;
+}
+
+size_t IMB_gpu_get_texture_format_size(const ImBuf *ibuf,
+                                       bool high_bitdepth,
+                                       bool use_grayscale)
+{
+  return GPU_texture_format_size(IMB_gpu_get_texture_format(ibuf, high_bitdepth, use_grayscale));
 }
 
 void IMB_gpu_clamp_half_float(ImBuf *image_buffer)

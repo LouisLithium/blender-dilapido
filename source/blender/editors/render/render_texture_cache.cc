@@ -215,6 +215,10 @@ static void generate_texture_cache(Main *bmain,
     }
   });
 
+  /* The .tx contents may have changed; drop the in-memory compressed chains.
+   * Disk entries are invalidated by their .tx size/mtime header. */
+  BKE_image_texture_streaming_clear_compression_cache();
+
   /* Report stats. */
   if (found_tx.is_empty()) {
     BKE_report(reports, RPT_INFO, "No image files found to generate tx files");
@@ -440,7 +444,28 @@ static wmOperatorStatus clear_texture_cache_exec(bContext *C, wmOperator *op)
     }
   }
 
-  BKE_reportf(op->reports, RPT_INFO, "Deleted %d tx files", deleted_num);
+  Set<std::string> bc_dirs;
+  for (const std::string &tx_filepath : tx_files) {
+    char dir[FILE_MAX];
+    BLI_path_split_dir_part(tx_filepath.c_str(), dir, sizeof(dir));
+    char bc_dir[FILE_MAX];
+    BLI_path_join(bc_dir, sizeof(bc_dir), dir, "bc_cache");
+    bc_dirs.add(bc_dir);
+  }
+
+  int deleted_bc = 0;
+  for (const std::string &bc_dir : bc_dirs) {
+    if (BLI_is_dir(bc_dir.c_str()) && BLI_delete(bc_dir.c_str(), true, true) == 0) {
+      deleted_bc++;
+    }
+  }
+  BKE_image_texture_streaming_clear_compression_cache();
+
+  BKE_reportf(op->reports,
+              RPT_INFO,
+              "Deleted %d tx files and %d compression cache directories",
+              deleted_num,
+              deleted_bc);
   return OPERATOR_FINISHED;
 }
 

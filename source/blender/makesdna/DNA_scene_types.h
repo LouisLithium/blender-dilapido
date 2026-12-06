@@ -2710,6 +2710,19 @@ struct SceneEEVEE {
   int shadow_pool_size = 512;
   int shadow_ray_count = 1;
   int shadow_step_count = 6;
+  /**
+   * Update shadows cast by jittered transparent materials every N samples. The scene does not
+   * change between TAA samples, so opaque shadows can be reused. Values above 1 trade some
+   * temporal noise in transparent shadows for a proportional reduction of shadow map updates.
+   */
+  int shadow_jitter_interval = 1;
+  /**
+   * Render jittered transparent shadow casters into a second shadow atlas so that their
+   * per-sample updates do not re-rasterize the opaque casters. Costs one extra shadow atlas of
+   * the same size as the shadow pool.
+   */
+  char use_transparent_shadow_atlas = 0;
+  char _pad_shadow_jitter[3] = {0, 0, 0};
   float shadow_resolution_scale = 1.0f;
 
   float clamp_surface_direct = 0;
@@ -2732,7 +2745,10 @@ struct SceneEEVEE {
   int use_texture_streaming = 0;
   int texture_streaming_prepass_lod = 3;
   int texture_streaming_budget_mb = 4096;
-  int _pad_texture_streaming = 0;
+  char use_texture_streaming_compression = 1;
+  char use_texture_streaming_compression_normal = 1;
+  char use_texture_streaming_compression_data = 1;
+  char _pad_texture_streaming = 0;
   /* Simplify > Texture Resolution scale (1.0 = full resolution). */
   float texture_resolution = 1.0f;
   float texture_resolution_render = 1.0f;

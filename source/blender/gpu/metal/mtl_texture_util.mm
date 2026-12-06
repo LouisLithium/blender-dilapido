@@ -116,6 +116,10 @@ size_t get_mtl_format_bytesize(MTLPixelFormat tex_format)
     case MTLPixelFormatBC2_RGBA_sRGB:
     case MTLPixelFormatBC3_RGBA:
     case MTLPixelFormatBC3_RGBA_sRGB:
+    case MTLPixelFormatBC4_RUnorm:
+    case MTLPixelFormatBC5_RGUnorm:
+    case MTLPixelFormatBC7_RGBAUnorm:
+    case MTLPixelFormatBC7_RGBAUnorm_sRGB:
       return 1;
 
     default:
@@ -148,7 +152,12 @@ int get_mtl_format_num_components(MTLPixelFormat tex_format)
     case MTLPixelFormatBC1_RGBA:
     case MTLPixelFormatBC2_RGBA:
     case MTLPixelFormatBC3_RGBA:
+    case MTLPixelFormatBC7_RGBAUnorm:
+    case MTLPixelFormatBC7_RGBAUnorm_sRGB:
       return 4;
+
+    case MTLPixelFormatBC5_RGUnorm:
+      return 2;
 
     case MTLPixelFormatRG11B10Float:
       return 3;
@@ -168,6 +177,7 @@ int get_mtl_format_num_components(MTLPixelFormat tex_format)
     case MTLPixelFormatRG8Snorm:
       return 2;
 
+    case MTLPixelFormatBC4_RUnorm:
     case MTLPixelFormatR8Uint:
     case MTLPixelFormatR8Sint:
     case MTLPixelFormatR8Unorm:

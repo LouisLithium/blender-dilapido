@@ -682,6 +682,8 @@ class RENDER_PT_eevee_sampling_shadows(RenderButtonsPanel, Panel):
 
         col = layout.column()
         col.prop(props, "shadow_resolution_scale", text="Resolution")
+        col.prop(props, "shadow_jitter_interval", text="Transparent Update")
+        col.prop(props, "use_transparent_shadow_atlas")
 
 
 class RENDER_PT_eevee_sampling(RenderButtonsPanel, Panel):
@@ -867,6 +869,11 @@ class RENDER_PT_eevee_texture_streaming(RenderButtonsPanel, Panel):
         col.active = props.use_texture_streaming
         col.prop(props, "texture_streaming_prepass_lod")
         col.prop(props, "texture_streaming_budget_mb")
+        col.prop(props, "use_texture_streaming_compression")
+        sub = col.column()
+        sub.active = props.use_texture_streaming_compression
+        sub.prop(props, "use_texture_streaming_compression_normal")
+        sub.prop(props, "use_texture_streaming_compression_data")
 
         col = layout.column()
         col.separator()
@@ -877,6 +884,7 @@ class RENDER_PT_eevee_texture_streaming(RenderButtonsPanel, Panel):
         col = layout.column(align=True)
         col.active = props.use_texture_streaming
         col.label(text="Cache: <image dir>/blender_tx")
+        col.label(text="Compression: <image dir>/blender_tx/bc_cache")
         row = col.row(align=True)
         row.operator("render.generate_texture_cache", text="Generate Cache")
         row.operator("render.clear_texture_cache", text="Clear Cache")

@@ -1200,12 +1200,18 @@ inline void PassBase<T>::material_set(Manager &manager,
          * the virtual-tile indirection: pass -1 so the shader uses the plain
          * texture path. This also avoids stale per-image info between renders. */
         const bool final_pass = BKE_image_texture_streaming_final_pass();
-        const int info_index_int = (final_pass || info_index == uint32_t(-1)) ?
-                                       -1 :
-                                       int(info_index);
-        float info_index_float;
-        memcpy(&info_index_float, &info_index_int, sizeof(float));
-        push_constant(tex->info_index_name, info_index_float);
+        const int image_index = (final_pass || info_index == uint32_t(-1)) ? -1 :
+                                                                             int(info_index);
+        /* Mark two-channel BC5 normal maps. The shader reconstructs Z from XY
+         * instead of relying on an unreliable blue-channel sentinel. Query the
+         * bound texture directly: the image may not have been uploaded yet
+         * when the material pass is recorded. */
+        const bool is_bc5 = gputex.texture != nullptr && *gputex.texture != nullptr &&
+                            GPU_texture_format(*gputex.texture) == gpu::TextureFormat::UNORM_BC5;
+        /* Numeric encoding, not a float bit pattern: (index + 1) * 2 + flag.
+         * This avoids NaN/bit-pattern canonicalization in push constants. */
+        const int code = (image_index + 1) * 2 + (is_bc5 ? 1 : 0);
+        push_constant(tex->info_index_name, float(code));
       }
     }
     else if (tex->colorband) {
