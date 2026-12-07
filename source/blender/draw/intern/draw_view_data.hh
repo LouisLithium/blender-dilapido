@@ -100,6 +100,10 @@ struct DRWViewData {
 
   void texture_list_size_validate(const int2 &size);
 
+  /** Free all engine instances and transient draw resources. The viewport
+   * recreates them on the next draw. */
+  void free_engine_data();
+
   template<typename CallbackT> void foreach_engine(CallbackT callback)
   {
     /* IMPORTANT: Order here defines the draw order. */

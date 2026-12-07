@@ -44,6 +44,15 @@ void DRW_engines_free();
 void DRW_module_init();
 void DRW_module_exit();
 
+/**
+ * Free persistent viewport engine data (render targets, shadow/raytrace
+ * resources, framebuffers) before an offline render. This reclaims VRAM that
+ * the interactive viewport would otherwise hold while the render allocates its
+ * own buffers. Safe to call on the main thread with a GPU context; the viewport
+ * recreates the resources on its next draw.
+ */
+void DRW_viewport_engine_data_free();
+
 void DRW_engine_external_free(RegionView3D *rv3d);
 
 enum eDRWSelectStage {

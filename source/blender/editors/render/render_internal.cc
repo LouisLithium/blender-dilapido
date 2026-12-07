@@ -48,15 +48,20 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "DRW_engine.hh"
+
 #include "ED_render.hh"
 #include "ED_screen.hh"
 #include "ED_util.hh"
 
-#include "RE_engine.h"
-#include "RE_pipeline.h"
+#include "GPU_context.hh"
+#include "GPU_state.hh"
 
 #include "IMB_imbuf.hh"
 #include "IMB_imbuf_types.hh"
+
+#include "RE_engine.h"
+#include "RE_pipeline.h"
 
 #include "RNA_access.hh"
 #include "RNA_define.hh"
@@ -295,6 +300,19 @@ static wmOperatorStatus screen_render_exec(bContext *C, wmOperator *op)
   }
 
   re = RE_NewSceneRender(scene);
+
+  /* Final renders allocate their own EEVEE render targets, shadow atlases and
+   * ray-tracing buffers while the interactive viewport still holds a full set.
+   * On large scenes the two together can exceed VRAM and trigger a device loss.
+   * The viewport recreates its resources on the next draw. */
+  if (!G.background && GPU_context_active_get() != nullptr) {
+    DRW_viewport_engine_data_free();
+    /* Drop the viewport's streamed image textures as well. The render rebuilds
+     * them at its own LODs; keeping both sets resident is what pushes large
+     * scenes over the VRAM limit. */
+    BKE_image_free_all_gputextures(mainp);
+    GPU_finish();
+  }
 
   G.is_break = false;
 

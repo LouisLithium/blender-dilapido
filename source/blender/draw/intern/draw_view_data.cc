@@ -108,6 +108,14 @@ void DRWViewData::texture_list_size_validate(const int2 &size)
   }
 }
 
+void DRWViewData::free_engine_data()
+{
+  this->clear(true);
+  /* The framebuffers were freed above. Reset the size so the next viewport
+   * draw recreates them along with the engine instances. */
+  this->texture_list_size = int2(0);
+}
+
 void DRW_view_data_reset(DRWViewData *view_data)
 {
   view_data->foreach_enabled_engine([&](DrawEngine &instance) { instance.used = false; });

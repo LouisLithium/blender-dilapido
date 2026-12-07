@@ -169,6 +169,15 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph){
 
   delete instance;
 
+  /* Final renders synchronously release their GPU resources. Vulkan otherwise
+   * keeps the render targets, shadow atlases and ray-tracing buffers in the
+   * orphaned list until a later frame, which peaks VRAM when the viewport
+   * immediately reallocates its own resources after F12. Background renders do
+   * not share VRAM with a viewport and keep the asynchronous free path. */
+  if (!G.background) {
+    GPU_finish();
+  }
+
   /* Enforce the residency budget only after the GPU has finished the frame and
    * no material still references the textures. This evicts least-recently-used
    * streaming mips without corrupting the frame that was just rendered. */
@@ -176,7 +185,10 @@ static void eevee_render(RenderEngine *engine, Depsgraph *depsgraph){
   if (BKE_image_texture_streaming_enabled() && stream_stats.budget_bytes > 0 &&
       stream_stats.resident_bytes > stream_stats.budget_bytes)
   {
-    GPU_finish();
+    if (G.background) {
+      /* Background renders use the asynchronous free path above. */
+      GPU_finish();
+    }
     BKE_image_texture_streaming_trim_budget();
   }
   BKE_image_texture_streaming_clear_prefetch();

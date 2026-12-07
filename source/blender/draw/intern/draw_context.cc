@@ -375,10 +375,14 @@ const Mesh *DRW_object_get_editmesh_cage_for_drawing(const Object &object)
 /** \name Viewport (DRW_viewport)
  * \{ */
 
+/* Last DRWData that belongs to an interactive viewport. Kept so an offline
+ * render can release the viewport's persistent GPU resources while the main
+ * thread is blocked rendering. Cleared when the owning GPUViewport is freed. */
+static DRWData *g_viewport_draw_data = nullptr;
+
 DRWData *DRW_viewport_data_create()
 {
   DRWData *drw_data = MEM_new_zeroed<DRWData>("DRWData");
-
   drw_data->default_view = new draw::View("DrawDefaultView");
 
   for (int i = 0; i < 2; i++) {
@@ -409,6 +413,9 @@ void DRWData::modules_exit()
 
 void DRW_viewport_data_free(DRWData *drw_data)
 {
+  if (g_viewport_draw_data == drw_data) {
+    g_viewport_draw_data = nullptr;
+  }
   for (int i = 0; i < 2; i++) {
     delete drw_data->view_data[i];
   }
@@ -417,6 +424,22 @@ void DRW_viewport_data_free(DRWData *drw_data)
   DRW_curves_module_free(drw_data->curves_module);
   delete drw_data->default_view;
   MEM_delete(drw_data);
+}
+
+void DRW_viewport_engine_data_free()
+{
+  if (g_viewport_draw_data == nullptr) {
+    return;
+  }
+  if (GPU_context_active_get() == nullptr) {
+    return;
+  }
+  /* Make sure no viewport command buffer is still using the resources that
+   * are about to be deleted. */
+  GPU_finish();
+  for (int i = 0; i < 2; i++) {
+    g_viewport_draw_data->view_data[i]->free_engine_data();
+  }
 }
 
 static DRWData *drw_viewport_data_ensure(GPUViewport *viewport)
@@ -445,6 +468,7 @@ void DRWContext::acquire_data()
     else if (this->viewport) {
       /* Use viewport's persistent DRWData. */
       this->data = drw_viewport_data_ensure(this->viewport);
+      g_viewport_draw_data = this->data;
     }
     else {
       /* Create temporary DRWData. Freed in drw_manager_exit(). */
