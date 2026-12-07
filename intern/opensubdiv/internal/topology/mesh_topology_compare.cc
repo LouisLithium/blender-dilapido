@@ -7,6 +7,7 @@
 #include "internal/topology/mesh_topology.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstring>
 #include <opensubdiv/sdc/crease.h>
 #include <vector>
@@ -141,7 +142,12 @@ static bool isEqualVertexTags(const MeshTopology &mesh_topology,
     const float current_sharpness = mesh_topology.getVertexSharpness(vertex_index);
     const float requested_sharpness = getEffectiveVertexSharpness(converter, vertex_index);
 
-    if (current_sharpness != requested_sharpness) {
+    /* NaN is not equal to itself, but a NaN sharpness on both sides still means that the topology
+     * is unchanged. Without this, a single invalid crease value would force a full topology
+     * rebuild (and evaluator recreation) on every update. */
+    if (!(current_sharpness == requested_sharpness) &&
+        !(std::isnan(current_sharpness) && std::isnan(requested_sharpness)))
+    {
       return false;
     }
   }
@@ -169,11 +175,15 @@ static bool isEqualEdgeTags(const MeshTopology &mesh_topology,
     const float current_sharpness = mesh_topology.getEdgeSharpness(edge_index);
     const float requested_sharpness = getEffectiveEdgeSharpness(converter, edge_index);
 
-    if (current_sharpness != requested_sharpness) {
+    /* See the comment in `isEqualVertexTags`: treat matching NaNs as equal. */
+    if (!(current_sharpness == requested_sharpness) &&
+        !(std::isnan(current_sharpness) && std::isnan(requested_sharpness)))
+    {
       return false;
     }
 
-    if (current_sharpness < 1e-6f) {
+    if (!(current_sharpness >= 1e-6f)) {
+      /* Also skips NaN sharpness. */
       continue;
     }
 

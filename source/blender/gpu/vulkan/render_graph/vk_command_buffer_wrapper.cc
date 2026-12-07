@@ -325,6 +325,13 @@ void VKCommandBufferWrapper::end_query(VkQueryPool vk_query_pool, uint32_t query
   vkCmdEndQuery(vk_command_buffer_, vk_query_pool, query_index);
 }
 
+void VKCommandBufferWrapper::write_timestamp(VkQueryPool vk_query_pool,
+                                             uint32_t query_index,
+                                             VkPipelineStageFlagBits vk_pipeline_stage)
+{
+  vkCmdWriteTimestamp(vk_command_buffer_, vk_pipeline_stage, vk_query_pool, query_index);
+}
+
 void VKCommandBufferWrapper::reset_query_pool(VkQueryPool vk_query_pool,
                                               uint32_t first_query,
                                               uint32_t query_count)

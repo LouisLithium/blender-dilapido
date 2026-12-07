@@ -223,6 +223,7 @@
 /* Only during surface shading (forward and deferred eval). */
 #define SHADOW_TILEMAPS_TEX_SLOT 4
 #define SHADOW_ATLAS_TEX_SLOT 5
+#define SHADOW_ATLAS_TRANSPARENT_TEX_SLOT 20
 #define VOLUME_PROBE_TEX_SLOT 6
 #define SPHERE_PROBE_TEX_SLOT 7
 #define VOLUME_SCATTERING_TEX_SLOT 8

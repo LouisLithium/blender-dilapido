@@ -61,7 +61,16 @@ VKContext::~VKContext()
   VKDevice &device = VKBackend::get().device;
   device.context_unregister(*this);
 
+  /* Ensure all timestamp queries are available and no query pool is still in use. */
+  if (!gpu_timer_pools_.is_empty()) {
+    vkDeviceWaitIdle(device.vk_handle());
+  }
   this->process_frame_timings();
+
+  for (GPUTimerQueryPool &pool : gpu_timer_pools_) {
+    vkDestroyQueryPool(device.vk_handle(), pool.vk_query_pool, nullptr);
+  }
+  gpu_timer_pools_.clear();
 }
 
 void VKContext::sync_backbuffer()

@@ -126,6 +126,12 @@ class ShadowPipeline {
   PassMain::Sub *surface_double_sided_ps_ = nullptr;
   PassMain::Sub *surface_single_sided_ps_ = nullptr;
 
+  /* Jittered transparent casters are rendered into a separate atlas so that their stochastic
+   * updates do not have to re-rasterize the opaque casters. */
+  PassMain transparent_render_ps_ = {"Shadow.Transparent"};
+  PassMain::Sub *transparent_double_sided_ps_ = nullptr;
+  PassMain::Sub *transparent_single_sided_ps_ = nullptr;
+
  public:
   ShadowPipeline(Instance &inst) : inst_(inst) {};
 
@@ -134,6 +140,7 @@ class ShadowPipeline {
   void sync();
 
   void render(View &view);
+  void render_transparent(View &view);
 };
 
 /** \} */

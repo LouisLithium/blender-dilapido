@@ -16,6 +16,8 @@ namespace eevee {
 /* Any entry point function using this should also use `[[texture_atomic]]`. */
 struct ShadowRenderData {
   [[sampler(SHADOW_ATLAS_TEX_SLOT)]] usampler2DArrayAtomic shadow_atlas_tx;
+  [[sampler(SHADOW_ATLAS_TRANSPARENT_TEX_SLOT)]] usampler2DArrayAtomic
+      shadow_atlas_transparent_tx;
   [[sampler(SHADOW_TILEMAPS_TEX_SLOT)]] usampler2D shadow_tilemaps_tx;
 
   [[compilation_constant]] bool shadow_random;
@@ -43,7 +45,16 @@ struct ShadowRenderData {
     uint2 texel_page = (texel >> tile.lod) & page_mask;
     texel = (uint2(tile.page.xy) << page_shift) | texel_page;
 
-    return uintBitsToFloat(texelFetch(shadow_atlas_tx, int3(int2(texel), int(tile.page.z)), 0).r);
+    float depth = uintBitsToFloat(
+        texelFetch(shadow_atlas_tx, int3(int2(texel), int(tile.page.z)), 0).r);
+    /* Transparent casters are rendered into a separate atlas so they can be refreshed without
+     * re-rasterizing the opaque casters. Taking the minimum of both atlases is equivalent to
+     * rasterizing all casters into a single atlas. When the feature is disabled, both samplers
+     * point to the same atlas and this reduces to the original single lookup (the extra fetch is
+     * a cache hit and measured to be free). */
+    float transparent_depth = uintBitsToFloat(
+        texelFetch(shadow_atlas_transparent_tx, int3(int2(texel), int(tile.page.z)), 0).r);
+    return min(depth, transparent_depth);
   }
 
   float punctual_sample_get(LightData light, float3 P) const

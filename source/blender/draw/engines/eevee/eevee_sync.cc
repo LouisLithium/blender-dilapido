@@ -20,6 +20,8 @@
 #include "draw_common.hh"
 #include "draw_sculpt.hh"
 
+#include "GPU_debug.hh"
+
 #include "eevee_instance.hh"
 
 namespace blender::eevee {
@@ -164,6 +166,7 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
   bool has_time_dependent_shadows = false;
   float inflate_bounds = 0.0f;
 
+  GPU_debug_group_begin("Sync.Common.Materials");
   for (const Material *material : materials) {
     has_volume |= material->has_volume;
     if (material->has_volume && !material->has_surface) {
@@ -188,21 +191,30 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
 
     inst_.cryptomatte.sync_material(bl_material);
   }
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.Common.Cryptomatte");
   inst_.cryptomatte.sync_object(ob_handle);
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.Common.Shadow");
   inst_.shadows.sync_object(
       ob_handle, is_alpha_blend, has_transparent_shadows, has_time_dependent_shadows);
+  GPU_debug_group_end();
 
   if (has_volume) {
+    GPU_debug_group_begin("Sync.Common.Volume");
     inst_.volume.object_sync(ob_handle);
+    GPU_debug_group_end();
   }
 
   if (inflate_bounds != 0.0f) {
     inst_.manager->update_handle_bounds(ob_handle.res_handle, ob_handle, inflate_bounds);
   }
 
+  GPU_debug_group_begin("Sync.Common.Attributes");
   inst_.manager->extract_object_attributes(ob_handle.res_handle, ob_handle, gpu_materials);
+  GPU_debug_group_end();
 }
 
 /** \} */
@@ -224,20 +236,25 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     return;
   }
 
+  GPU_debug_group_begin("Sync.Mesh.Handle");
   ObjectHandle ob_handle = sync_object(ob_ref, inst_.manager->unique_handle(ob_ref));
 
   bool has_motion = inst_.velocity.step_object_sync(ob_handle);
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.Mesh.Materials");
   MaterialArray &material_array = inst_.materials.material_array_get(ob_handle, has_motion);
 
   Span<gpu::Batch *> mat_geom = DRW_cache_object_surface_material_get(
       ob_handle.object, material_array.gpu_materials);
+  GPU_debug_group_end();
   if (mat_geom.is_empty()) {
     return;
   }
 
   Vector<Material *, 8> synced_materials;
 
+  GPU_debug_group_begin("Sync.Mesh.Draw");
   for (auto i : material_array.gpu_materials.index_range()) {
     gpu::Batch *geom = mat_geom[i];
     if (geom == nullptr) {
@@ -284,8 +301,11 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
       geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance));
     });
   }
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("Sync.Mesh.Common");
   sync_common(ob_handle, synced_materials.as_span(), material_array.gpu_materials);
+  GPU_debug_group_end();
 }
 
 bool SyncModule::sync_sculpt(const ObjectRef &ob_ref)

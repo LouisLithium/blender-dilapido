@@ -60,8 +60,8 @@ class VKContext : public Context, NonCopyable {
   /* Active shader specialization constants state. */
   shader::SpecializationConstants constants_state_;
 
-  /* Debug scope timings. Adapted form GLContext::TimeQuery.
-   * Only supports CPU timings for now. */
+  /* Debug scope timings. GPU timestamps are recorded inside the render graph and resolved
+   * asynchronously once the driver reports them as available. */
   struct ScopeTimings {
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
@@ -70,10 +70,49 @@ class VKContext : public Context, NonCopyable {
     std::string name;
     bool finished;
     TimePoint cpu_start, cpu_end;
+
+    /* GPU timestamp location. A scope has one query for its begin and one for its end. */
+    bool has_gpu_timing = false;
+    uint32_t gpu_start_pool = 0;
+    uint32_t gpu_start_index = 0;
+    uint32_t gpu_end_pool = 0;
+    uint32_t gpu_end_index = 0;
   };
   Vector<ScopeTimings> scope_timings;
 
-  void process_frame_timings();
+  /**
+   * Timestamp query pools used by `--profile-gpu`.
+   *
+   * Pools are chained (like `VKQueryPool`) and never reset while profiling. This allows results
+   * to be resolved several frames later without stalling the GPU, which matters in background
+   * rendering where frames are not submitted through `end_frame` at all.
+   */
+  struct GPUTimerQueryPool {
+    VkQueryPool vk_query_pool = VK_NULL_HANDLE;
+    uint32_t query_count = 0;
+    bool is_reset = false;
+  };
+  static constexpr uint32_t GPU_TIMER_QUERY_POOL_LEN = 8192;
+  static constexpr uint32_t GPU_TIMER_QUERY_POOL_MAX = 32;
+  Vector<GPUTimerQueryPool> gpu_timer_pools_;
+  float gpu_timer_period_ = 0.0f;
+  bool gpu_timer_supported_ = false;
+  bool gpu_timer_disabled_ = false;
+
+  /**
+   * Allocate the timestamp queries for a scope and record its begin timestamp in the render graph.
+   * Returns false when timestamps are unsupported or the query budget is exhausted.
+   */
+  bool gpu_timer_begin(ScopeTimings &scope);
+  /** Record the end timestamp of a scope in the render graph. */
+  void gpu_timer_end(ScopeTimings &scope);
+
+  /** Resolve completed GPU timings and write them to the profile report. */
+  bool gpu_timer_resolve(bool wait);
+  /** Emit CPU-only timings when GPU timestamps are unavailable. */
+  void process_cpu_timings();
+
+  void process_frame_timings(bool wait = false);
 
  public:
   VKDiscardPool discard_pool;

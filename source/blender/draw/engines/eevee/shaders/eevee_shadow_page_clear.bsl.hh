@@ -11,6 +11,7 @@
 namespace eevee::shadow {
 
 struct PageClear {
+  [[push_constant]] int clear_atlas;
   [[storage(2, read)]] const ShadowPagesInfoData &pages_infos_buf;
   [[storage(6, read)]] const uint (&dst_coord_buf)[SHADOW_RENDER_MAP_SIZE];
   [[image(SHADOW_ATLAS_IMG_SLOT, read_write, UINT_32)]] uimage2DArrayAtomic shadow_atlas_img;
@@ -25,6 +26,9 @@ struct PageClear {
 void page_clear_comp([[resource_table]] PageClear &srt,
                      [[global_invocation_id]] const uint3 global_id)
 {
+  if (srt.clear_atlas == 0) {
+    return;
+  }
   /* We clear the destination pixels directly for the atomicMin technique. */
   uint page_packed = srt.dst_coord_buf[global_id.z];
   uint3 page_co = shadow_page_unpack(page_packed);

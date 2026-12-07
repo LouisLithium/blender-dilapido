@@ -39,6 +39,7 @@ void VKContext::debug_group_begin(const char *name, int index)
   timings.cpu_start = ScopeTimings::Clock::now();
 
   scope_timings.append(timings);
+  gpu_timer_begin(scope_timings.last());
 }
 
 void VKContext::debug_group_end()
@@ -54,6 +55,7 @@ void VKContext::debug_group_end()
     if (!query.finished) {
       query.finished = true;
       query.cpu_end = ScopeTimings::Clock::now();
+      gpu_timer_end(query);
       break;
     }
     if (i == 0) {
@@ -62,35 +64,240 @@ void VKContext::debug_group_end()
   }
 }
 
-void VKContext::process_frame_timings()
+bool VKContext::gpu_timer_begin(ScopeTimings &scope)
 {
-  if (!G.profile_gpu) {
-    return;
+  if (gpu_timer_disabled_) {
+    return false;
   }
 
-  Vector<ScopeTimings> &queries = scope_timings;
-
-  bool frame_is_valid = !queries.is_empty();
-
-  for (int i = queries.size() - 1; i >= 0; i--) {
-    if (!queries[i].finished) {
-      frame_is_valid = false;
-      CLOG_ERROR(&LOG, "Profile GPU error: Missing GPU_debug_group_end() call");
+  if (!gpu_timer_supported_) {
+    const VkPhysicalDeviceProperties &properties =
+        VKBackend::get().device.physical_device_properties_get();
+    if (properties.limits.timestampPeriod <= 0.0f ||
+        properties.limits.timestampComputeAndGraphics == VK_FALSE) {
+      gpu_timer_disabled_ = true;
+      CLOG_WARN(&LOG, "Profile GPU: device does not support timestamps, falling back to CPU.");
+      return false;
     }
-    break;
+    gpu_timer_period_ = properties.limits.timestampPeriod;
+    gpu_timer_supported_ = true;
   }
 
-  if (!frame_is_valid) {
+  auto alloc_query = [&](uint32_t &r_pool_index, uint32_t &r_query_index) -> bool {
+    if (gpu_timer_pools_.is_empty() ||
+        gpu_timer_pools_.last().query_count + 1 > GPU_TIMER_QUERY_POOL_LEN)
+    {
+      if (gpu_timer_pools_.size() >= GPU_TIMER_QUERY_POOL_MAX) {
+        gpu_timer_disabled_ = true;
+        CLOG_WARN(&LOG,
+                  "Profile GPU: timestamp query budget exhausted, disabling GPU timings.");
+        return false;
+      }
+
+      VkQueryPoolCreateInfo create_info = {};
+      create_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+      create_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      create_info.queryCount = GPU_TIMER_QUERY_POOL_LEN;
+
+      VkQueryPool vk_query_pool = VK_NULL_HANDLE;
+      VkResult result = vkCreateQueryPool(
+          VKBackend::get().device.vk_handle(), &create_info, nullptr, &vk_query_pool);
+      if (result != VK_SUCCESS) {
+        gpu_timer_disabled_ = true;
+        CLOG_WARN(&LOG, "Profile GPU: could not create timestamp query pool.");
+        return false;
+      }
+
+      GPUTimerQueryPool pool = {};
+      pool.vk_query_pool = vk_query_pool;
+      gpu_timer_pools_.append(pool);
+
+      /* Newly created query pools need to be reset before the first timestamp is written. */
+      render_graph::VKResetQueryPoolNode::Data reset_query_pool = {};
+      reset_query_pool.vk_query_pool = vk_query_pool;
+      reset_query_pool.first_query = 0;
+      reset_query_pool.query_count = GPU_TIMER_QUERY_POOL_LEN;
+      render_graph().add_node(reset_query_pool);
+    }
+
+    r_pool_index = uint32_t(gpu_timer_pools_.size() - 1);
+    GPUTimerQueryPool &pool = gpu_timer_pools_.last();
+    r_query_index = pool.query_count++;
+    return true;
+  };
+
+  if (!alloc_query(scope.gpu_start_pool, scope.gpu_start_index)) {
+    return false;
+  }
+  if (!alloc_query(scope.gpu_end_pool, scope.gpu_end_index)) {
+    return false;
+  }
+
+  scope.has_gpu_timing = true;
+
+  render_graph::VKWriteTimestampNode::Data write_timestamp = {};
+  write_timestamp.vk_query_pool = gpu_timer_pools_[scope.gpu_start_pool].vk_query_pool;
+  write_timestamp.query_index = scope.gpu_start_index;
+  write_timestamp.vk_pipeline_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  render_graph().add_node(write_timestamp);
+  return true;
+}
+
+void VKContext::gpu_timer_end(ScopeTimings &scope)
+{
+  if (!scope.has_gpu_timing) {
     return;
   }
 
-  for (ScopeTimings &query : queries) {
+  render_graph::VKWriteTimestampNode::Data write_timestamp = {};
+  write_timestamp.vk_query_pool = gpu_timer_pools_[scope.gpu_end_pool].vk_query_pool;
+  write_timestamp.query_index = scope.gpu_end_index;
+  write_timestamp.vk_pipeline_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  render_graph().add_node(write_timestamp);
+}
+
+/**
+ * Read all timestamps from a query pool.
+ *
+ * When `wait` is false the availability bit is used so that no GPU stall is introduced. Only
+ * complete pools are returned.
+ */
+static bool gpu_timer_read_pool(VKDevice &device,
+                                VkQueryPool vk_query_pool,
+                                uint32_t query_count,
+                                bool wait,
+                                Vector<uint64_t> &r_values)
+{
+  r_values.clear();
+  r_values.resize(query_count);
+
+  if (wait) {
+    VkResult result = vkGetQueryPoolResults(device.vk_handle(),
+                                            vk_query_pool,
+                                            0,
+                                            query_count,
+                                            query_count * sizeof(uint64_t),
+                                            r_values.data(),
+                                            sizeof(uint64_t),
+                                            VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+    return result == VK_SUCCESS;
+  }
+
+  /* With availability enabled each query writes its 64-bit result followed by a 32-bit
+   * availability flag. The data is tightly packed, hence the 12 bytes stride. */
+  Vector<uint32_t> raw(query_count * 3);
+  VkResult result = vkGetQueryPoolResults(device.vk_handle(),
+                                          vk_query_pool,
+                                          0,
+                                          query_count,
+                                          raw.size() * sizeof(uint32_t),
+                                          raw.data(),
+                                          3 * sizeof(uint32_t),
+                                          VK_QUERY_RESULT_64_BIT |
+                                              VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+  if (result != VK_SUCCESS) {
+    return false;
+  }
+
+  for (uint32_t i = 0; i < query_count; i++) {
+    if (raw[i * 3 + 2] == 0) {
+      return false;
+    }
+    r_values[i] = uint64_t(raw[i * 3]) | (uint64_t(raw[i * 3 + 1]) << 32);
+  }
+  return true;
+}
+
+bool VKContext::gpu_timer_resolve(bool wait)
+{
+  if (scope_timings.is_empty() || gpu_timer_pools_.is_empty()) {
+    return false;
+  }
+
+  VKDevice &device = VKBackend::get().device;
+  const int pool_len = gpu_timer_pools_.size();
+  Vector<bool> pool_ready(pool_len, false);
+  Vector<Vector<uint64_t>> pool_values(pool_len);
+
+  for (int i = 0; i < pool_len; i++) {
+    const GPUTimerQueryPool &pool = gpu_timer_pools_[i];
+    if (pool.query_count == 0) {
+      pool_ready[i] = true;
+      continue;
+    }
+    pool_ready[i] = gpu_timer_read_pool(
+        device, pool.vk_query_pool, pool.query_count, wait, pool_values[i]);
+  }
+
+  Vector<ScopeTimings> remaining;
+  remaining.reserve(scope_timings.size());
+  bool emitted = false;
+
+  for (const ScopeTimings &scope : scope_timings) {
+    if (!scope.finished) {
+      remaining.append(scope);
+      continue;
+    }
+
+    const uint64_t cpu_start = scope.cpu_start.time_since_epoch().count();
+    const uint64_t cpu_end = scope.cpu_end.time_since_epoch().count();
+
+    if (!scope.has_gpu_timing) {
+      ProfileReport::get().add_group_cpu(scope.name, cpu_start, cpu_end);
+      emitted = true;
+      continue;
+    }
+
+    if (!pool_ready[scope.gpu_start_pool] || !pool_ready[scope.gpu_end_pool]) {
+      remaining.append(scope);
+      continue;
+    }
+
+    const uint64_t gpu_start_ticks = pool_values[scope.gpu_start_pool][scope.gpu_start_index];
+    const uint64_t gpu_end_ticks = pool_values[scope.gpu_end_pool][scope.gpu_end_index];
+    const uint64_t gpu_start = uint64_t(double(gpu_start_ticks) * double(gpu_timer_period_));
+    const uint64_t gpu_end = uint64_t(double(gpu_end_ticks) * double(gpu_timer_period_));
+
+    ProfileReport::get().add_group(scope.name, gpu_start, gpu_end, cpu_start, cpu_end);
+    emitted = true;
+  }
+
+  scope_timings.clear();
+  for (const ScopeTimings &scope : remaining) {
+    scope_timings.append(scope);
+  }
+  return emitted;
+}
+
+void VKContext::process_cpu_timings()
+{
+  for (const ScopeTimings &query : scope_timings) {
+    if (!query.finished) {
+      continue;
+    }
     ProfileReport::get().add_group_cpu(query.name,
                                        query.cpu_start.time_since_epoch().count(),
                                        query.cpu_end.time_since_epoch().count());
   }
+  scope_timings.clear();
+}
 
-  queries.clear();
+void VKContext::process_frame_timings(bool wait)
+{
+  if (!G.profile_gpu) {
+    return;
+  }
+  if (scope_timings.is_empty()) {
+    return;
+  }
+
+  if (gpu_timer_pools_.is_empty()) {
+    /* GPU timestamps are unsupported. Keep the previous CPU-only behavior. */
+    process_cpu_timings();
+    return;
+  }
+
+  gpu_timer_resolve(wait);
 }
 
 bool VKContext::debug_capture_begin(const char *title)

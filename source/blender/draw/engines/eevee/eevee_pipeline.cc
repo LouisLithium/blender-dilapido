@@ -202,7 +202,6 @@ void WorldVolumePipeline::render(View &view)
 void ShadowPipeline::sync()
 {
   render_ps_.init();
-
   {
     DRWState state = DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_LESS;
 
@@ -220,20 +219,55 @@ void ShadowPipeline::sync()
     surface_single_sided_ps_ = &pass.sub("Shadow.Surface.Single-Sided");
     surface_single_sided_ps_->state_set(state | DRW_STATE_CULL_BACK);
   }
+
+  if (inst_.shadows.use_transparent_atlas()) {
+    transparent_render_ps_.init();
+    DRWState state = DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_LESS;
+
+    draw::PassMain::Sub &pass = transparent_render_ps_.sub("Shadow.Transparent");
+    pass.state_set(state);
+    pass.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+    pass.bind_ssbo(SHADOW_RENDER_VIEW_BUF_SLOT, &inst_.shadows.render_view_buf_);
+    pass.bind_image(SHADOW_ATLAS_IMG_SLOT, inst_.shadows.transparent_atlas_tx_);
+    pass.bind_ssbo(SHADOW_RENDER_MAP_BUF_SLOT, &inst_.shadows.render_map_buf_);
+    pass.bind_ssbo(SHADOW_PAGE_INFO_SLOT, &inst_.shadows.pages_infos_data_);
+    pass.bind_resources(inst_.uniform_data);
+    pass.bind_resources(inst_.sampling);
+    pass.bind_resources(inst_.materials);
+    transparent_double_sided_ps_ = &pass.sub("Shadow.Transparent.Double-Sided");
+    transparent_single_sided_ps_ = &pass.sub("Shadow.Transparent.Single-Sided");
+    transparent_single_sided_ps_->state_set(state | DRW_STATE_CULL_BACK);
+  }
 }
 
 PassMain::Sub *ShadowPipeline::surface_material_add(blender::Material *material,
                                                     GPUMaterial *gpumat)
 {
-  PassMain::Sub *pass = (material->blend_flag & MA_BL_CULL_BACKFACE_SHADOW) ?
-                            surface_single_sided_ps_ :
-                            surface_double_sided_ps_;
+  const bool single_sided = (material->blend_flag & MA_BL_CULL_BACKFACE_SHADOW);
+  /* NOTE: `MA_BL_TRANSPARENT_SHADOW` is enabled by default on all materials. Only materials that
+   * actually have a transparent BSDF participate in the stochastic shadow jitter, and only those
+   * may be moved to the separate atlas. */
+  const bool transparent = inst_.shadows.use_transparent_atlas() &&
+                           (material->blend_flag & MA_BL_TRANSPARENT_SHADOW) &&
+                           GPU_material_flag_get(gpumat, GPU_MATFLAG_TRANSPARENT);
+  PassMain::Sub *pass;
+  if (transparent) {
+    pass = single_sided ? transparent_single_sided_ps_ : transparent_double_sided_ps_;
+  }
+  else {
+    pass = single_sided ? surface_single_sided_ps_ : surface_double_sided_ps_;
+  }
   return &pass->sub(GPU_material_get_name(gpumat));
 }
 
 void ShadowPipeline::render(View &view)
 {
   inst_.manager->submit(render_ps_, view);
+}
+
+void ShadowPipeline::render_transparent(View &view)
+{
+  inst_.manager->submit(transparent_render_ps_, view);
 }
 
 /** \} */
@@ -1137,7 +1171,9 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   }
 
   GPU_framebuffer_bind(combined_fb);
+  GPU_debug_group_begin("Deferred.EvalLight");
   inst_.manager->submit(eval_light_ps_, render_view);
+  GPU_debug_group_end();
 
   inst_.subsurface.render(
       direct_radiance_txs_[0], indirect_result_.closures[0], closure_bits_, render_view);
@@ -1145,17 +1181,23 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   radiance_feedback_tx_ = rt_buffer.feedback_ensure(!use_feedback_output_, extent);
 
   if (use_feedback_output_ && use_clamp_direct_) {
-    /* We need to do a copy before the combine pass (otherwise we have a dependency issue) to save
+    /* We need to do a copy before the combine pass (otherwise there is a dependency issue) to save
      * the emission and the previous layer's radiance. */
+    GPU_debug_group_begin("Deferred.FeedbackCopyBefore");
     GPU_texture_copy(radiance_feedback_tx_, rb.combined_tx);
+    GPU_debug_group_end();
   }
 
   GPU_framebuffer_bind(combined_fb);
+  GPU_debug_group_begin("Deferred.Combine");
   inst_.manager->submit(combine_ps_, render_view);
+  GPU_debug_group_end();
 
   if (use_feedback_output_ && !use_clamp_direct_) {
     /* We skip writing the radiance during the combine pass. Do a simple fast copy. */
+    GPU_debug_group_begin("Deferred.FeedbackCopyAfter");
     GPU_texture_copy(radiance_feedback_tx_, rb.combined_tx);
+    GPU_debug_group_end();
   }
 
   indirect_result_.release();
@@ -1660,7 +1702,7 @@ void DeferredProbePipeline::render(View &view,
   inst_.hiz_buffer.update();
 
   inst_.lights.set_view(view, extent);
-  inst_.shadows.render(view, extent);
+  inst_.shadows.render(view, extent, false);
   inst_.volume_probes.set_view(view);
   inst_.sphere_probes.set_view(view);
 
@@ -1768,7 +1810,7 @@ void PlanarProbePipeline::render(View &view,
   inst_.hiz_buffer.update();
 
   inst_.lights.set_view(view, extent);
-  inst_.shadows.render(view, extent);
+  inst_.shadows.render(view, extent, false);
   inst_.volume_probes.set_view(view);
   inst_.sphere_probes.set_view(view);
 

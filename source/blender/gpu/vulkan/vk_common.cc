@@ -91,6 +91,10 @@ VkImageAspectFlags to_vk_image_aspect_flag_bits(const TextureFormat format)
     case TextureFormat::SNORM_DXT1:
     case TextureFormat::SNORM_DXT3:
     case TextureFormat::SNORM_DXT5:
+    case TextureFormat::UNORM_BC4:
+    case TextureFormat::UNORM_BC5:
+    case TextureFormat::UNORM_BC7:
+    case TextureFormat::SRGB_BC7:
     case TextureFormat::SRGBA_8_8_8:
     case TextureFormat::UFLOAT_9_9_9_EXP_5:
       return VK_IMAGE_ASPECT_COLOR_BIT;

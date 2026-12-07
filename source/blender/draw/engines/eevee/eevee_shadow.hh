@@ -13,6 +13,8 @@
 #include "BLI_pool.hh"
 #include "BLI_vector.hh"
 
+#include <climits>
+
 #include "GPU_batch.hh"
 
 #include "eevee_camera.hh"
@@ -202,6 +204,20 @@ class ShadowModule {
 
   /* Used to call caster_update_ps_ only once per sync (Initialized on begin_sync). */
   bool update_casters_ = false;
+  /* Diagnostics for `--profile-gpu` runs. */
+  int recalc_casters_count_ = 0;
+  int shape_changed_casters_count_ = 0;
+  /* Sample index for which the jittered transparent casters were last tagged. */
+  uint64_t jittered_update_sample_ = UINT64_MAX;
+  /* Clear the main atlas only when the opaque casters are going to be re-rendered. */
+  int clear_main_atlas_ = 1;
+  int clear_transparent_atlas_ = 1;
+  /* Scene time whose shadow maps are currently cached. Used to reuse opaque shadow maps across
+   * the TAA samples of a frame (and across the samples of a motion blur time step). */
+  int cached_frame_ = INT_MIN;
+  float cached_time_ = -1.0f;
+  uint64_t frame_first_sample_ = 0;
+  bool frame_shadows_updated_ = false;
 
   /* -------------------------------------------------------------------- */
   /** \name Tile-map Management
@@ -259,8 +275,14 @@ class ShadowModule {
    * \{ */
 
   static constexpr gpu::TextureFormat atlas_type = gpu::TextureFormat::UINT_32;
-  /** Atlas containing all physical pages. */
+  /** Atlas containing all physical pages (opaque casters when transparent split is enabled). */
   Texture atlas_tx_ = {"shadow_atlas_tx_"};
+  /** Atlas containing only jittered transparent casters. Shares the page mapping with
+   * #atlas_tx_. */
+  Texture transparent_atlas_tx_ = {"shadow_transparent_atlas_tx_"};
+  /** When true, transparent casters are rendered into #transparent_atlas_tx_ and jitter updates
+   * only refresh that atlas. */
+  bool use_transparent_atlas_ = false;
 
   /** Pool of unallocated pages waiting to be assigned to specific tiles in the tile-map atlas. */
   ShadowPageHeapBuf pages_free_data_ = {"PagesFreeBuf"};
@@ -355,7 +377,7 @@ class ShadowModule {
    * If called multiple time for the same view, it will only do the depth buffer scanning
    * to check any new opaque surfaces.
    * Needs to be called after `LightModule::set_view();` and after `ShadowModule::set_view();`. */
-  void render(View &view, int2 extent);
+  void render(View &view, int2 extent, bool is_main_view = true);
 
   void debug_end_sync();
   void debug_draw(View &view, gpu::FrameBuffer *view_fb);
@@ -363,12 +385,19 @@ class ShadowModule {
   template<typename PassType> void bind_resources(PassType &pass)
   {
     pass.bind_texture(SHADOW_ATLAS_TEX_SLOT, &atlas_tx_);
+    pass.bind_texture(SHADOW_ATLAS_TRANSPARENT_TEX_SLOT,
+                      use_transparent_atlas_ ? &transparent_atlas_tx_ : &atlas_tx_);
     pass.bind_texture(SHADOW_TILEMAPS_TEX_SLOT, &tilemap_pool.tilemap_tx);
   }
 
   const ShadowSceneData &get_data()
   {
     return data_;
+  }
+
+  bool use_transparent_atlas() const
+  {
+    return use_transparent_atlas_;
   }
 
   float global_lod_bias() const

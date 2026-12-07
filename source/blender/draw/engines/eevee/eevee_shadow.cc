@@ -12,6 +12,8 @@
 #include "GPU_batch_utils.hh"
 #include "GPU_compute.hh"
 
+#include <cstdlib>
+
 #include "GPU_context.hh"
 #include "eevee_instance.hh"
 
@@ -582,6 +584,9 @@ void ShadowModule::init()
                     (inst_.is_image_render ||
                      (!inst_.is_navigating && !inst_.is_transforming && !inst_.is_playback &&
                       (scene.eevee.flag & SCE_EEVEE_SHADOW_JITTERED_VIEWPORT)));
+  if (std::getenv("BLENDER_EEVEE_NO_SHADOW_JITTER")) {
+    use_jitter = false;
+  }
   update_lights |= assign_if_different(enabled_, enable_shadow);
   update_lights |= assign_if_different(data_.use_jitter, bool32_t(use_jitter));
   if (update_lights) {
@@ -622,6 +627,34 @@ void ShadowModule::init()
     atlas_tx_.ensure_2d_array(ShadowModule::atlas_type, int2(1), 1);
     inst_.info_append_i18n(
         "Error: Could not allocate shadow atlas. Most likely out of GPU memory.");
+  }
+
+  /* Optional separate atlas for jittered transparent casters. It shares the page mapping of the
+   * main atlas, so jitter updates can refresh it without re-rasterizing the opaque casters. This
+   * costs a second shadow atlas, so it is opt-in. */
+  use_transparent_atlas_ =
+      enabled_ && ((scene.eevee.use_transparent_shadow_atlas != 0) ||
+                   (std::getenv("BLENDER_EEVEE_SHADOW_TRANSPARENT_ATLAS") != nullptr));
+  if (use_transparent_atlas_) {
+    if (transparent_atlas_tx_.ensure_2d_array(
+            atlas_type, atlas_extent, atlas_layers, tex_usage))
+    {
+      do_full_update_ = true;
+    }
+    if (!transparent_atlas_tx_.is_valid()) {
+      use_transparent_atlas_ = false;
+      inst_.info_append_i18n(
+          "Error: Could not allocate transparent shadow atlas. Disabling transparent-only "
+          "shadow updates.");
+    }
+    else {
+      transparent_atlas_tx_.filter_mode(false);
+      do_full_update_ = true;
+    }
+  }
+  else if (transparent_atlas_tx_.is_valid()) {
+    /* Reclaim the memory when the feature is turned off. */
+    transparent_atlas_tx_.free();
   }
 
   /* Read end of the swap-chain to avoid stall. */
@@ -672,6 +705,9 @@ void ShadowModule::begin_sync()
   curr_casters_.clear();
   jittered_transparent_casters_.clear();
   update_casters_ = true;
+  jittered_update_sample_ = UINT64_MAX;
+  recalc_casters_count_ = 0;
+  shape_changed_casters_count_ = 0;
 
   if (box_batch_ == nullptr) {
     box_batch_ = GPU_batch_unit_cube();
@@ -758,6 +794,8 @@ void ShadowModule::sync_object(const ObjectHandle &ob_handle,
   }
 
   const bool shape_changed = has_time_dependent_shadows && inst_.materials.material_time_changed;
+  recalc_casters_count_ += (ob_handle.recalc != 0) ? 1 : 0;
+  shape_changed_casters_count_ += shape_changed ? 1 : 0;
 
   for (int i : IndexRange(ob_handle.instances_count())) {
     ShadowObject &shadow_ob = objects_.lookup_or_add_default(ObjectKey(ob_handle, i));
@@ -773,6 +811,12 @@ void ShadowModule::sync_object(const ObjectHandle &ob_handle,
       }
 
       if (has_jittered_transparency) {
+        if (std::getenv("BLENDER_EEVEE_SHADOW_STATS")) {
+          printf("SHADOW_JITTERED_CASTER %s (instance %d)\n",
+                 ob_handle.object->id.name + 2,
+                 i);
+          fflush(stdout);
+        }
         jittered_transparent_casters_.append(instance_handle.raw());
       }
       else {
@@ -841,6 +885,21 @@ void ShadowModule::end_sync()
   jittered_transparent_casters_.push_update();
 
   curr_casters_.push_update();
+
+  if (std::getenv("BLENDER_EEVEE_SHADOW_STATS")) {
+    printf("SHADOW_SYNC sample=%llu/%llu casters=%d updated=%d recalc=%d shape_changed=%d "
+           "jittered_transparent=%d use_jitter=%d full_update=%d\n",
+           (unsigned long long)inst_.sampling.sample_index(),
+           (unsigned long long)inst_.sampling.sample_count(),
+           int(curr_casters_.size()),
+           int(curr_casters_updated_.size()),
+           recalc_casters_count_,
+           shape_changed_casters_count_,
+           int(jittered_transparent_casters_.size()),
+           int(data_.use_jitter),
+           int(do_full_update_));
+    fflush(stdout);
+  }
 
   if (do_full_update_) {
     do_full_update_ = false;
@@ -1112,6 +1171,20 @@ void ShadowModule::end_sync()
         sub.bind_ssbo("pages_infos_buf", pages_infos_data_);
         sub.bind_ssbo("dst_coord_buf", dst_coord_buf_);
         sub.bind_image("shadow_atlas_img", atlas_tx_);
+        sub.push_constant("clear_atlas", &clear_main_atlas_, 1);
+        sub.dispatch(clear_dispatch_buf_);
+        sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
+      }
+      if (use_transparent_atlas_) {
+        /** Clear pages in the transparent-only atlas. */
+        PassSimple::Sub &sub = pass.sub("RenderClearTransparent");
+        sub.framebuffer_set(&render_fb_);
+        sub.state_set(DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_ALWAYS);
+        sub.shader_set(inst_.shaders.static_shader_get(SHADOW_PAGE_CLEAR));
+        sub.bind_ssbo("pages_infos_buf", pages_infos_data_);
+        sub.bind_ssbo("dst_coord_buf", dst_coord_buf_);
+        sub.bind_image("shadow_atlas_img", transparent_atlas_tx_);
+        sub.push_constant("clear_atlas", &clear_transparent_atlas_, 1);
         sub.dispatch(clear_dispatch_buf_);
         sub.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS);
       }
@@ -1220,6 +1293,20 @@ bool ShadowModule::shadow_update_finished(int loop_count)
         shadow_page_len_);
   }
 
+  if (std::getenv("BLENDER_EEVEE_SHADOW_STATS")) {
+    printf("SHADOW_STATS loop=%d tilemaps=%d max_views=%d used=%d update=%d alloc=%d rendered=%d "
+           "needed=%d\n",
+           loop_count,
+           int(tilemap_pool.tilemaps_data.size()),
+           max_view_per_tilemap_,
+           stats.page_used_count,
+           stats.page_update_count,
+           stats.page_allocated_count,
+           stats.page_rendered_count,
+           stats.view_needed_count);
+    fflush(stdout);
+  }
+
   /* Rendering is finished if we rendered all the remaining pages. */
   return stats.view_needed_count <= SHADOW_VIEW_MAX;
 }
@@ -1295,11 +1382,67 @@ void ShadowModule::set_view(View &view, int2 extent)
   data_.film_pixel_radius = screen_pixel_radius(view.wininv(), view.is_persp(), extent);
 }
 
-void ShadowModule::render(View &view, int2 extent)
+void ShadowModule::render(View &view, int2 extent, bool is_main_view)
 {
   if (enabled_ == false) {
     /* All lights have been tagged to have no shadow. */
     return;
+  }
+
+  /* The scene does not change between TAA samples of the same frame, so opaque shadow maps can
+   * be reused after the first sample. Shadows cast by jittered transparent materials still need
+   * to be refreshed, but at a configurable interval. */
+  int jitter_interval = clamp_i(inst_.scene->eevee.shadow_jitter_interval, 1, 16);
+  if (const char *interval_str = std::getenv("BLENDER_EEVEE_SHADOW_JITTER_INTERVAL")) {
+    jitter_interval = clamp_i(atoi(interval_str), 1, 16);
+  }
+  const bool can_reuse = is_main_view && inst_.is_image_render;
+
+  const uint64_t sample_index = inst_.sampling.sample_index();
+  const int frame = inst_.materials.material_frame;
+  const float time = inst_.materials.material_time;
+  if (frame != cached_frame_ || time != cached_time_) {
+    cached_frame_ = frame;
+    cached_time_ = time;
+    frame_first_sample_ = sample_index;
+    frame_shadows_updated_ = false;
+  }
+
+  const bool full_update = !frame_shadows_updated_;
+  if (full_update) {
+    frame_shadows_updated_ = true;
+  }
+
+  const uint64_t frame_sample = sample_index >= frame_first_sample_ ?
+                                    sample_index - frame_first_sample_ :
+                                    0;
+  const bool jitter_tick = (frame_sample % uint64_t(jitter_interval)) == 0;
+  const bool update_jittered = full_update || jitter_tick;
+  const bool reuse_this_sample = can_reuse && !full_update;
+  const bool transparent_only =
+      use_transparent_atlas_ && reuse_this_sample && update_jittered && !full_update;
+  clear_main_atlas_ = transparent_only ? 0 : 1;
+  clear_transparent_atlas_ = 1;
+
+  if (reuse_this_sample && !update_jittered) {
+    return;
+  }
+
+  if (std::getenv("BLENDER_EEVEE_SHADOW_STATS")) {
+    printf("SHADOW_CALL sample=%llu tilemaps=%d casters=%d jittered_transparent=%d interval=%d "
+           "reuse_sample=%d full=%d img=%d main=%d frame=%d mtime=%.4f\n",
+           (unsigned long long)inst_.sampling.sample_index(),
+           int(tilemap_pool.tilemaps_data.size()),
+           int(curr_casters_.size()),
+           int(jittered_transparent_casters_.size()),
+           jitter_interval,
+           int(reuse_this_sample),
+           int(full_update),
+           int(inst_.is_image_render),
+           int(is_main_view),
+           frame,
+           time);
+    fflush(stdout);
   }
 
   input_depth_extent_ = extent;
@@ -1328,13 +1471,19 @@ void ShadowModule::render(View &view, int2 extent)
 
       inst_.manager->submit(tilemap_setup_ps_, view);
       if (loop_count == 0) {
-        if (assign_if_different(update_casters_, false)) {
+        if (!reuse_this_sample && assign_if_different(update_casters_, false)) {
           /* Run caster update only once. */
           /* TODO(fclem): There is an optimization opportunity here where we can
            * test casters only against the static tile-maps instead of all of them. */
           inst_.manager->submit(caster_update_ps_, view);
         }
-        inst_.manager->submit(jittered_transparent_caster_update_ps_, view);
+        if (update_jittered &&
+            (std::getenv("BLENDER_EEVEE_SHADOW_JITTER_EVERY_LAYER") ||
+             jittered_update_sample_ != sample_index))
+        {
+          jittered_update_sample_ = sample_index;
+          inst_.manager->submit(jittered_transparent_caster_update_ps_, view);
+        }
         inst_.manager->submit(update_propagate_ps_, view);
       }
       inst_.manager->submit(tilemap_usage_ps_, view);
@@ -1355,7 +1504,16 @@ void ShadowModule::render(View &view, int2 extent)
       GPU_framebuffer_multi_viewports_set(render_fb_,
                                           reinterpret_cast<int (*)[4]>(multi_viewports_.data()));
 
-      inst_.pipelines.shadow.render(shadow_multi_view_);
+      if (use_transparent_atlas_) {
+        if (!transparent_only) {
+          inst_.pipelines.shadow.render(shadow_multi_view_);
+          GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+        }
+        inst_.pipelines.shadow.render_transparent(shadow_multi_view_);
+      }
+      else {
+        inst_.pipelines.shadow.render(shadow_multi_view_);
+      }
 
       if (use_flush) {
         GPU_flush();

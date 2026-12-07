@@ -7,6 +7,7 @@
  */
 
 #include <cstdio>
+#include <cstdlib>
 
 #include "CLG_log.h"
 
@@ -1093,15 +1094,21 @@ void DRWContext::sync(iter_callback_t iter_callback)
   /* Custom callback defines the set of object to sync. */
   iter_callback(dupli_handler, extraction);
 
+  GPU_debug_group_begin("DRW.Extract.All");
   dupli_handler.extract_all(extraction);
   for (Object *object : this->delayed_extraction) {
     draw::drw_batch_cache_generate_requested_evaluated_mesh_or_curve(object, *extraction.graph);
   }
   this->delayed_extraction.clear();
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("DRW.Extract.Wait");
   extraction.work_and_wait();
+  GPU_debug_group_end();
 
+  GPU_debug_group_begin("DRW.Curves.Update");
   DRW_curves_update(*view_data_active->manager);
+  GPU_debug_group_end();
 }
 
 void DRWContext::engines_init_and_sync(iter_callback_t iter_callback)
@@ -1923,19 +1930,36 @@ void DRW_render_object_iter(
   };
 
   draw_ctx.sync([&](DupliCacheManager &duplis, ExtractionGraph &extraction) {
+    static const bool sync_stats = std::getenv("BLENDER_DRW_SYNC_STATS") != nullptr;
+    GPU_debug_group_begin("DRW.Sync.Iterate");
     foreach_obref_in_scene(draw_ctx, should_draw_object, [&](ObjectRef &ob_ref) {
       if (ob_ref.is_dupli() == false) {
+        GPU_debug_group_begin("DRW.Batch.Validate");
         draw::drw_batch_cache_validate(ob_ref.object);
+        GPU_debug_group_end();
       }
       else {
+        GPU_debug_group_begin("DRW.Dupli");
         duplis.try_add(ob_ref);
+        GPU_debug_group_end();
       }
       callback(ob_ref, engine, depsgraph);
       if (ob_ref.is_dupli() == false) {
+        const double time_start = sync_stats ? BLI_time_now_seconds() : 0.0;
+        GPU_debug_group_begin("DRW.Batch.Generate");
         draw::drw_batch_cache_generate_requested(ob_ref.object, *extraction.graph);
+        GPU_debug_group_end();
+        if (sync_stats) {
+          double ms = (BLI_time_now_seconds() - time_start) * 1000.0;
+          if (ms > 1.0) {
+            printf("DRW_BATCH %-40s %7.2f ms\n", ob_ref.object->id.name + 2, ms);
+            fflush(stdout);
+          }
+        }
       }
       /* Batch generation for duplis happens after iter_callback. */
     });
+    GPU_debug_group_end();
   });
 }
 

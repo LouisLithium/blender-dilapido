@@ -9,6 +9,8 @@
  */
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 
 #include "MEM_guardedalloc.h"
@@ -1239,6 +1241,19 @@ void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,
   }
 
   const DRWBatchFlag batches_to_create = batch_requested & ~cache.batch_ready;
+
+  static const bool mesh_stats = std::getenv("BLENDER_DRW_MESH_STATS") != nullptr;
+  if (mesh_stats && STREQ(mesh.id.name + 2, "Cylinder.015")) {
+    printf("MESH_FLAGS ob=%-20s req=0x%llx create=0x%llx\n",
+           ob.id.name + 2,
+           (unsigned long long)batch_requested,
+           (unsigned long long)batches_to_create);
+    fflush(stdout);
+  }
+
+  if (batches_to_create == 0) {
+    return;
+  }
 
   const bool do_subdivision = BKE_subsurf_modifier_has_gpu_subdiv(&mesh);
 
