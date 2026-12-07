@@ -2793,7 +2793,13 @@ static std::string image_streaming_source_path(const Image &image, const ImageUs
    * texture streaming cache miss and forces a full source decode. */
   const char *base_path = (image.id.lib != nullptr) ? image.id.lib->filepath :
                                                       BKE_main_blendfile_path_from_global();
-  BLI_path_abs(filepath, base_path);
+  /* Library paths are usually stored relative to the main file too. Make the
+   * base absolute first, otherwise BLI_path_abs leaves the image path relative
+   * and the .tx lookup always misses for linked images. */
+  char base_path_abs[FILE_MAX];
+  STRNCPY(base_path_abs, base_path);
+  BLI_path_abs(base_path_abs, BKE_main_blendfile_path_from_global());
+  BLI_path_abs(filepath, base_path_abs);
 
   if (image.source == IMA_SRC_TILED) {
     int tile_number = 1001;
