@@ -198,6 +198,15 @@ struct StreamingMipResult {
   std::shared_ptr<CompressedMipChain> compressed;
 };
 
+static size_t image_streaming_compressed_mip_bytes(gpu::TextureFormat format, int width, int height)
+{
+  const bool block8 = ELEM(format,
+                           gpu::TextureFormat::SRGB_DXT1,
+                           gpu::TextureFormat::SNORM_DXT1,
+                           gpu::TextureFormat::UNORM_BC4);
+  return size_t((width + 3) / 4) * size_t((height + 3) / 4) * (block8 ? 8 : 16);
+}
+
 static gpu::TextureFormat image_streaming_compression_format(const Image &image);
 static bool image_streaming_imbuf_is_opaque(const ImBuf &ibuf);
 static void image_streaming_trace(const char *tag,
@@ -1143,9 +1152,18 @@ static gpu::TextureFormat image_streaming_compression_format(const Image &image)
   }
   if (STREQ(image.colorspace_settings.name, "Non-Color")) {
     /* Single-channel metal/roughness/mask data. The worker verifies that the
-     * base mip is actually BW; 3-channel data stays uncompressed. */
-    return image_streaming_bc4_enabled() ? gpu::TextureFormat::UNORM_BC4 :
-                                           gpu::TextureFormat::Invalid;
+     * base mip is actually BW; 3-channel data stays uncompressed.
+     *
+     * BC4 is implemented but disabled for production: it can lose the Vulkan
+     * device when the GUI viewport refines mip levels. Single-channel data uses
+     * the R8 upload path instead. Set BLENDER_TEX_STREAM_BC4=1 explicitly to
+     * test the BC4 path. */
+    if (!image_streaming_bc4_enabled() ||
+        std::getenv("BLENDER_TEX_STREAM_BC4") == nullptr)
+    {
+      return gpu::TextureFormat::Invalid;
+    }
+    return gpu::TextureFormat::UNORM_BC4;
   }
   if (STREQ(image.colorspace_settings.name, "sRGB")) {
     /* UDIM arrays share one format across layers, so use BC7 directly to keep
@@ -1707,7 +1725,6 @@ static std::shared_ptr<CompressedMipChain> image_streaming_build_compressed_chai
   const bool is_bc1 = ELEM(format, gpu::TextureFormat::SRGB_DXT1, gpu::TextureFormat::SNORM_DXT1);
   const bool is_bc4 = format == gpu::TextureFormat::UNORM_BC4;
   const bool is_bc7 = ELEM(format, gpu::TextureFormat::UNORM_BC7, gpu::TextureFormat::SRGB_BC7);
-  const int block_size = (is_bc1 || is_bc4) ? 8 : 16;
   auto chain = std::make_shared<CompressedMipChain>();
   chain->format = format;
   chain->width = base->x;
@@ -1727,8 +1744,28 @@ static std::shared_ptr<CompressedMipChain> image_streaming_build_compressed_chai
     }
     const int width = mip_ibuf->x;
     const int height = mip_ibuf->y;
-    const size_t block_bytes = size_t((width + 3) / 4) * size_t((height + 3) / 4) *
-                               size_t(block_size);
+    const int expected_width = max_ii(1, chain->width >> mip);
+    const int expected_height = max_ii(1, chain->height >> mip);
+    if (width != expected_width || height != expected_height) {
+      /* A non-standard .tx mip chain would make GPU_texture_create_compressed_2d
+       * read past the chain while uploading. Fall back to the uncompressed
+       * source instead. */
+      if (std::getenv("BLENDER_TEX_STREAM_COMP_DEBUG") != nullptr) {
+        std::fprintf(stderr,
+                     "BCCHAIN_DIM_MISMATCH %s mip=%d got=%dx%d expected=%dx%d\n",
+                     tx_path.c_str(),
+                     mip,
+                     width,
+                     height,
+                     expected_width,
+                     expected_height);
+      }
+      if (owned_mip) {
+        IMB_freeImBuf(mip_ibuf);
+      }
+      return nullptr;
+    }
+    const size_t block_bytes = image_streaming_compressed_mip_bytes(format, width, height);
     const size_t offset = chain->data.size();
     chain->mip_offsets.push_back(int64_t(offset));
     chain->data.resize(offset + block_bytes);
@@ -3409,7 +3446,33 @@ static ImageGPUTextures image_get_gpu_texture(
 
       if (prefetched.compressed != nullptr) {
         const CompressedMipChain &chain = *prefetched.compressed;
-        if (requested_lod >= 0 && requested_lod < chain.mip_count) {
+        bool chain_valid = requested_lod >= 0 && requested_lod < chain.mip_count;
+        int64_t chain_available = 0;
+        int64_t chain_required = 0;
+        if (chain_valid) {
+          const int64_t offset = chain.mip_offsets[requested_lod];
+          chain_available = int64_t(chain.data.size()) - offset;
+          for (int mip = requested_lod; mip < chain.mip_count; mip++) {
+            const int mip_w = max_ii(1, chain.width >> mip);
+            const int mip_h = max_ii(1, chain.height >> mip);
+            chain_required += int64_t(
+                image_streaming_compressed_mip_bytes(chain.format, mip_w, mip_h));
+          }
+          if (chain_available < chain_required) {
+            /* Never hand a truncated chain to the GPU upload path: it would read
+             * past the cached data. Fall back to the uncompressed texture. */
+            if (std::getenv("BLENDER_TEX_STREAM_COMP_DEBUG") != nullptr) {
+              std::fprintf(stderr,
+                           "BCCHAIN_SHORT %s lod=%d available=%lld required=%lld\n",
+                           tx_path.c_str(),
+                           requested_lod,
+                           static_cast<long long>(chain_available),
+                           static_cast<long long>(chain_required));
+            }
+            chain_valid = false;
+          }
+        }
+        if (chain_valid) {
           const int base_w = max_ii(1, chain.width >> requested_lod);
           const int base_h = max_ii(1, chain.height >> requested_lod);
           const int mip_len = chain.mip_count - requested_lod;

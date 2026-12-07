@@ -873,7 +873,6 @@ class RENDER_PT_eevee_texture_streaming(RenderButtonsPanel, Panel):
         sub = col.column()
         sub.active = props.use_texture_streaming_compression
         sub.prop(props, "use_texture_streaming_compression_normal")
-        sub.prop(props, "use_texture_streaming_compression_data")
 
         col = layout.column()
         col.separator()

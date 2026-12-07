@@ -2747,7 +2747,7 @@ struct SceneEEVEE {
   int texture_streaming_budget_mb = 4096;
   char use_texture_streaming_compression = 1;
   char use_texture_streaming_compression_normal = 1;
-  char use_texture_streaming_compression_data = 1;
+  char use_texture_streaming_compression_data = 0;
   char _pad_texture_streaming = 0;
   /* Simplify > Texture Resolution scale (1.0 = full resolution). */
   float texture_resolution = 1.0f;

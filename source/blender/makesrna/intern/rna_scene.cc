@@ -8924,11 +8924,12 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
       srna, "use_texture_streaming_compression_data", PROP_BOOLEAN, PROP_NONE);
   RNA_def_property_boolean_sdna(
       prop, nullptr, "use_texture_streaming_compression_data", 1);
-  RNA_def_property_boolean_default(prop, true);
+  RNA_def_property_boolean_default(prop, false);
   RNA_def_property_ui_text(
       prop,
       "Compress Data",
-      "Store single-channel Non-Color data textures as BC4 (half the base-level size of R8)");
+      "Store single-channel Non-Color data textures as BC4 (experimental, disabled)");
+  RNA_def_property_flag(prop, PROP_HIDDEN);
   RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
   RNA_def_property_update(
       prop, NC_SCENE | ND_RENDER_OPTIONS, "rna_SceneEEVEE_texture_compression_update");
